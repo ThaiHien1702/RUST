@@ -3,6 +3,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 mod frame;
 mod source;
+mod storage;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions::default();
@@ -19,6 +20,8 @@ fn main() -> eframe::Result {
 struct CamCountApp {
     hinh_moi: Option<Receiver<frame::Frame>>,
     texture: Option<egui::TextureHandle>,
+    hinh_cuoi: Option<frame::Frame>,
+    thong_bao: String,
     so_hinh: u32,
     moc: Instant,
     hinh_moi_giay: f32,
@@ -29,6 +32,8 @@ impl CamCountApp {
         CamCountApp {
             hinh_moi: None,
             texture: None,
+            hinh_cuoi: None,
+            thong_bao: String::new(),
             so_hinh: 0,
             moc: Instant::now(),
             hinh_moi_giay: 0.0,
@@ -60,6 +65,7 @@ impl eframe::App for CamCountApp {
                         }
                     }
                     self.so_hinh += 1;
+                    self.hinh_cuoi = Some(hinh);
                 }
             }
 
@@ -71,10 +77,40 @@ impl eframe::App for CamCountApp {
             }
             ui.label(format!("{:.0} hình/giây", self.hinh_moi_giay));
 
+            ui.horizontal(|ui| {
+                if ui.button("📷 Chụp ảnh").clicked() {
+                    self.thong_bao = match &self.hinh_cuoi {
+                        Some(hinh) => chup_anh(hinh),
+                        None => "Chưa có hình để chụp".to_owned(),
+                    };
+                }
+                if ui.button("📂 Mở thư mục ảnh").clicked() {
+                    let _ = std::fs::create_dir_all(THU_MUC_ANH);
+                    let _ = std::process::Command::new("explorer")
+                        .arg(THU_MUC_ANH)
+                        .spawn();
+                }
+                ui.label(&self.thong_bao);
+            });
+
             if let Some(texture) = &self.texture {
                 ui.add(egui::Image::new(texture).fit_to_exact_size(ui.available_size()));
             }
         });
+    }
+}
+
+const THU_MUC_ANH: &str = "captures";
+
+fn chup_anh(hinh: &frame::Frame) -> String {
+    let duong_dan = storage::capture_path(
+        std::path::Path::new(THU_MUC_ANH),
+        chrono::Local::now().naive_local(),
+        storage::CaptureKind::Manual,
+    );
+    match storage::save_jpeg(hinh, &duong_dan) {
+        Ok(()) => format!("Đã lưu {}", duong_dan.display()),
+        Err(loi) => format!("Lỗi khi lưu ảnh: {loi}"),
     }
 }
 
