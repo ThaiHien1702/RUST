@@ -1,12 +1,14 @@
-use serde::{Deserialize, Serialize};
+use crate::source::SourceKind;
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::Path;
 
 /// Các cài đặt được nhớ giữa những lần mở ứng dụng (file `config.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Tên webcam.
-    pub source: String,
+    /// Nguồn hình: webcam, camera IP hoặc file video.
+    #[serde(deserialize_with = "doc_nguon")]
+    pub source: SourceKind,
     /// Tỉ lệ khung hình phải thay đổi để tính là chuyển động (0.02 = 2%).
     pub sensitivity: f32,
     /// Số giây nghỉ giữa hai lần tự chụp.
@@ -22,7 +24,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Config {
         Config {
-            source: "1080P Web Camera".to_owned(),
+            source: SourceKind::Webcam("1080P Web Camera".to_owned()),
             sensitivity: 0.02,
             cooldown_secs: 5,
             capture_dir: "captures".to_owned(),
@@ -30,6 +32,21 @@ impl Default for Config {
             max_capture_bytes: 5 * 1024 * 1024 * 1024,
         }
     }
+}
+
+/// File cũ ghi `source = "Tên webcam"`; file mới ghi theo loại nguồn. Đọc được cả hai.
+fn doc_nguon<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SourceKind, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum HaiKieu {
+        TenWebcam(String),
+        Nguon(SourceKind),
+    }
+
+    Ok(match HaiKieu::deserialize(deserializer)? {
+        HaiKieu::TenWebcam(ten) => SourceKind::Webcam(ten),
+        HaiKieu::Nguon(nguon) => nguon,
+    })
 }
 
 impl Config {
@@ -103,7 +120,7 @@ mod tests {
         let thu_muc = tempfile::tempdir().unwrap();
         let tep = thu_muc.path().join("config.toml");
         let cau_hinh = Config {
-            source: "Máy ảnh \"A\"".to_owned(),
+            source: SourceKind::Rtsp("rtsp://10.0.0.5/s1".to_owned()),
             sensitivity: 0.1,
             cooldown_secs: 30,
             capture_dir: "D:/anh".to_owned(),
@@ -114,6 +131,38 @@ mod tests {
         cau_hinh.save(&tep).unwrap();
 
         assert_eq!(Config::load(&tep), (cau_hinh, None));
+    }
+
+    #[test]
+    fn luu_roi_doc_lai_moi_loai_nguon() {
+        let thu_muc = tempfile::tempdir().unwrap();
+        let tep = thu_muc.path().join("config.toml");
+        let cac_nguon = [
+            SourceKind::Webcam("Máy ảnh \"A\"".to_owned()),
+            SourceKind::Rtsp("rtsp://10.0.0.5/s1".to_owned()),
+            SourceKind::File(std::path::PathBuf::from("D:/video/thu.mp4")),
+        ];
+
+        for nguon in cac_nguon {
+            let cau_hinh = Config {
+                source: nguon,
+                ..Config::default()
+            };
+            cau_hinh.save(&tep).unwrap();
+            assert_eq!(Config::load(&tep), (cau_hinh, None));
+        }
+    }
+
+    #[test]
+    fn file_cu_ghi_source_la_ten_webcam() {
+        let thu_muc = tempfile::tempdir().unwrap();
+        let tep = thu_muc.path().join("config.toml");
+        std::fs::write(&tep, "source = \"Webcam cũ\"\ncooldown_secs = 10\n").unwrap();
+
+        let (cau_hinh, thong_bao) = Config::load(&tep);
+        assert_eq!(cau_hinh.source, SourceKind::Webcam("Webcam cũ".to_owned()));
+        assert_eq!(cau_hinh.cooldown_secs, 10);
+        assert!(thong_bao.is_none());
     }
 
     #[test]

@@ -9,6 +9,7 @@ chrono = "0.4.46"
 eframe = "0.31"
 ffmpeg-sidecar = "2.7.1"
 image = "0.25.10"
+rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
 

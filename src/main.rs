@@ -20,7 +20,11 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             cai_phong_chu(&cc.egui_ctx);
             let (cau_hinh, thong_bao) = config::Config::load(Path::new(app::TEP_CAU_HINH));
-            Ok(Box::new(app::CamCountApp::new(cau_hinh, thong_bao)))
+            Ok(Box::new(app::CamCountApp::new(
+                cau_hinh,
+                thong_bao,
+                &cc.egui_ctx,
+            )))
         }),
     )
 }

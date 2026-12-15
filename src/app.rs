@@ -1,13 +1,11 @@
 use crate::analysis::{self, Command, Event};
 use crate::capture::{DaChup, NoiLuu};
 use crate::config::Config;
-use crate::frame::Frame;
-use crate::source;
+use crate::source::{self, ReaderHandle, SourceKind, SourceStatus};
 use crate::storage::{self, CaptureKind, LimitOutcome, Usage};
 use eframe::egui;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -16,17 +14,46 @@ const TEP_SU_KIEN: &str = "events.csv";
 const SO_DONG_NHAT_KY: usize = 50;
 /// Chờ bấy lâu sau lần đổi cài đặt cuối rồi mới ghi file, để kéo thanh trượt không ghi liên tục.
 const CHO_TRUOC_KHI_LUU: Duration = Duration::from_millis(500);
+const MAU_LOI: egui::Color32 = egui::Color32::from_rgb(200, 40, 40);
 
-/// Ba đường liên lạc với các luồng nền, có từ lúc bấm "Kết nối".
+/// Liên lạc với các luồng nền, có từ lúc bấm "Kết nối". Hủy nó là ngắt nguồn hình.
 struct KetNoi {
-    hinh: Receiver<Arc<Frame>>,
+    doc: ReaderHandle,
     su_kien: Receiver<Event>,
     lenh: Sender<Command>,
+    trang_thai: SourceStatus,
+    /// Đã ghi nhật ký cho lần mất kết nối này chưa, để không ghi lại mỗi lần thử lại.
+    da_bao_mat_ket_noi: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LoaiNguon {
+    Webcam,
+    Rtsp,
+    File,
+}
+
+impl LoaiNguon {
+    fn ten(self) -> &'static str {
+        match self {
+            LoaiNguon::Webcam => "Webcam",
+            LoaiNguon::Rtsp => "Camera IP",
+            LoaiNguon::File => "File video",
+        }
+    }
 }
 
 pub struct CamCountApp {
     cau_hinh: Config,
     cau_hinh_doi_luc: Option<Instant>,
+
+    // Phần chọn nguồn hình trên thanh trên.
+    loai_nguon: LoaiNguon,
+    ten_webcam: String,
+    dia_chi_rtsp: String,
+    duong_dan_file: String,
+    danh_sach_webcam: Vec<String>,
+    dang_tim_webcam: Option<Receiver<Result<Vec<String>, String>>>,
 
     ket_noi: Option<KetNoi>,
     texture: Option<egui::TextureHandle>,
@@ -43,14 +70,38 @@ pub struct CamCountApp {
 }
 
 impl CamCountApp {
-    pub fn new(cau_hinh: Config, thong_bao: Option<String>) -> CamCountApp {
+    pub fn new(cau_hinh: Config, thong_bao: Option<String>, ctx: &egui::Context) -> CamCountApp {
         let hom_nay = chrono::Local::now().date_naive();
         let dung_luong =
             storage::usage(Path::new(&cau_hinh.capture_dir), hom_nay).unwrap_or_default();
 
+        let mut ten_webcam = String::new();
+        let mut dia_chi_rtsp = String::new();
+        let mut duong_dan_file = String::new();
+        let loai_nguon = match &cau_hinh.source {
+            SourceKind::Webcam(ten) => {
+                ten_webcam = ten.clone();
+                LoaiNguon::Webcam
+            }
+            SourceKind::Rtsp(dia_chi) => {
+                dia_chi_rtsp = dia_chi.clone();
+                LoaiNguon::Rtsp
+            }
+            SourceKind::File(duong_dan) => {
+                duong_dan_file = duong_dan.to_string_lossy().into_owned();
+                LoaiNguon::File
+            }
+        };
+
         let mut app = CamCountApp {
             cau_hinh,
             cau_hinh_doi_luc: None,
+            loai_nguon,
+            ten_webcam,
+            dia_chi_rtsp,
+            duong_dan_file,
+            danh_sach_webcam: Vec::new(),
+            dang_tim_webcam: None,
             ket_noi: None,
             texture: None,
             nhat_ky: VecDeque::new(),
@@ -65,6 +116,7 @@ impl CamCountApp {
         if let Some(thong_bao) = thong_bao {
             app.ghi_nhat_ky(thong_bao);
         }
+        app.tim_webcam(ctx);
         app
     }
 
@@ -76,13 +128,51 @@ impl CamCountApp {
         }
     }
 
+    /// Hỏi danh sách webcam ở một luồng riêng, vì việc này mất gần một giây.
+    fn tim_webcam(&mut self, ctx: &egui::Context) {
+        let (gui, nhan) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let ket_qua = source::list_webcams().map_err(|loi| loi.to_string());
+            let _ = gui.send(ket_qua);
+            ctx.request_repaint();
+        });
+        self.dang_tim_webcam = Some(nhan);
+    }
+
+    /// Nguồn hình theo những gì đang chọn trên thanh trên, hoặc lý do chưa kết nối được.
+    fn nguon_dang_chon(&self) -> Result<SourceKind, &'static str> {
+        match self.loai_nguon {
+            LoaiNguon::Webcam if self.ten_webcam.trim().is_empty() => Err("Chưa chọn webcam"),
+            LoaiNguon::Webcam => Ok(SourceKind::Webcam(self.ten_webcam.clone())),
+            LoaiNguon::Rtsp if self.dia_chi_rtsp.trim().is_empty() => {
+                Err("Chưa nhập địa chỉ camera IP")
+            }
+            LoaiNguon::Rtsp => Ok(SourceKind::Rtsp(self.dia_chi_rtsp.trim().to_owned())),
+            LoaiNguon::File if self.duong_dan_file.trim().is_empty() => Err("Chưa chọn file video"),
+            LoaiNguon::File => Ok(SourceKind::File(PathBuf::from(self.duong_dan_file.trim()))),
+        }
+    }
+
     /// Khởi động luồng đọc hình và luồng phân tích.
     fn ket_noi(&mut self, ctx: &egui::Context) {
-        let dau_ra = source::spawn_reader(self.cau_hinh.source.clone(), ctx.clone());
+        let nguon = match self.nguon_dang_chon() {
+            Ok(nguon) => nguon,
+            Err(ly_do) => {
+                self.ghi_nhat_ky(ly_do.to_owned());
+                return;
+            }
+        };
+        if nguon != self.cau_hinh.source {
+            self.cau_hinh.source = nguon.clone();
+            self.danh_dau_cau_hinh_doi();
+        }
+
+        let (doc, hinh_phan_tich) = source::spawn_reader(nguon.clone(), ctx.clone());
         let (gui_lenh, nhan_lenh) = channel();
         let (gui_su_kien, nhan_su_kien) = channel();
         analysis::spawn(
-            dau_ra.analysis,
+            hinh_phan_tich,
             nhan_lenh,
             gui_su_kien,
             self.noi_luu(),
@@ -90,9 +180,11 @@ impl CamCountApp {
         );
 
         self.ket_noi = Some(KetNoi {
-            hinh: dau_ra.ui,
+            doc,
             su_kien: nhan_su_kien,
             lenh: gui_lenh,
+            trang_thai: SourceStatus::Connecting,
+            da_bao_mat_ket_noi: false,
         });
 
         // Gửi các cài đặt hiện tại xuống luồng phân tích.
@@ -101,7 +193,26 @@ impl CamCountApp {
         self.gui_lenh(Command::SetCooldown(Duration::from_secs(
             self.cau_hinh.cooldown_secs,
         )));
-        self.ghi_nhat_ky(format!("Kết nối tới {}", self.cau_hinh.source));
+        self.ghi_nhat_ky(format!("Kết nối tới {}", nguon.mo_ta()));
+    }
+
+    fn ngat(&mut self) {
+        self.ket_noi = None; // Hủy tay cầm → luồng đọc dừng, ffmpeg bị tắt.
+        self.texture = None;
+        self.dang_chuyen_dong = false;
+        self.ti_le = 0.0;
+        self.hinh_moi_giay = 0.0;
+        self.ghi_nhat_ky("Đã ngắt nguồn hình".to_owned());
+    }
+
+    fn dang_co_hinh(&self) -> bool {
+        matches!(
+            &self.ket_noi,
+            Some(KetNoi {
+                trang_thai: SourceStatus::Running,
+                ..
+            })
+        )
     }
 
     fn gui_lenh(&self, lenh: Command) {
@@ -137,13 +248,21 @@ impl CamCountApp {
         }
     }
 
-    /// Lấy hình mới và các sự kiện từ luồng nền. Không bao giờ chờ.
+    /// Lấy hình mới, trạng thái và các sự kiện từ luồng nền. Không bao giờ chờ.
     fn nhan_du_lieu(&mut self, ctx: &egui::Context) {
+        self.nhan_danh_sach_webcam();
+
         let mut hinh_moi = None;
         let mut su_kien_moi = Vec::new();
+        let mut trang_thai_moi = Vec::new();
         if let Some(ket_noi) = &self.ket_noi {
-            hinh_moi = ket_noi.hinh.try_recv().ok();
+            hinh_moi = ket_noi.doc.frames.try_recv().ok();
             su_kien_moi.extend(ket_noi.su_kien.try_iter());
+            trang_thai_moi.extend(ket_noi.doc.status.try_iter());
+        }
+
+        for trang_thai in trang_thai_moi {
+            self.doi_trang_thai(trang_thai);
         }
 
         if let Some(hinh) = hinh_moi {
@@ -174,6 +293,56 @@ impl CamCountApp {
             self.hinh_moi_giay = self.so_hinh as f32 / da_qua;
             self.so_hinh = 0;
             self.moc = Instant::now();
+        }
+    }
+
+    fn nhan_danh_sach_webcam(&mut self) {
+        let Some(nhan) = &self.dang_tim_webcam else {
+            return;
+        };
+        let Ok(ket_qua) = nhan.try_recv() else {
+            return;
+        };
+        self.dang_tim_webcam = None;
+
+        match ket_qua {
+            Ok(danh_sach) => {
+                if danh_sach.is_empty() {
+                    self.ghi_nhat_ky("Không tìm thấy webcam nào".to_owned());
+                } else if self.ten_webcam.is_empty() {
+                    self.ten_webcam = danh_sach[0].clone();
+                }
+                self.danh_sach_webcam = danh_sach;
+            }
+            Err(loi) => self.ghi_nhat_ky(format!("Không lấy được danh sách webcam: {loi}")),
+        }
+    }
+
+    /// Ghi nhận trạng thái mới của nguồn hình; chỉ viết nhật ký khi chuyển sang loại khác.
+    fn doi_trang_thai(&mut self, moi: SourceStatus) {
+        let Some(ket_noi) = &mut self.ket_noi else {
+            return;
+        };
+        let cu = std::mem::replace(&mut ket_noi.trang_thai, moi.clone());
+
+        match moi {
+            SourceStatus::Connecting => {}
+            SourceStatus::Running => {
+                ket_noi.da_bao_mat_ket_noi = false;
+                if cu != SourceStatus::Running {
+                    self.ghi_nhat_ky("Đã có hình".to_owned());
+                }
+            }
+            SourceStatus::Disconnected { reason, .. } => {
+                // Luồng đọc thử lại mỗi 3 giây; chỉ ghi nhật ký cho lần mất đầu tiên.
+                let da_bao = std::mem::replace(&mut ket_noi.da_bao_mat_ket_noi, true);
+                self.dang_chuyen_dong = false;
+                self.ti_le = 0.0;
+                if !da_bao {
+                    self.ghi_nhat_ky(format!("Mất kết nối: {reason}. Đang tự thử lại…"));
+                }
+            }
+            SourceStatus::Error(loi) => self.ghi_nhat_ky(format!("Lỗi: {loi}")),
         }
     }
 
@@ -223,20 +392,108 @@ impl CamCountApp {
     fn ve_thanh_tren(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("thanh_tren").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(format!("Nguồn: {}", self.cau_hinh.source));
-                if self.ket_noi.is_none() && ui.button("Kết nối").clicked() {
+                let da_ket_noi = self.ket_noi.is_some();
+
+                // Đang kết nối thì khoá phần chọn nguồn; muốn đổi phải bấm "Ngắt" trước.
+                ui.add_enabled_ui(!da_ket_noi, |ui| self.ve_chon_nguon(ui, ctx));
+
+                if da_ket_noi {
+                    if ui.button("Ngắt").clicked() {
+                        self.ngat();
+                    }
+                } else if ui.button("Kết nối").clicked() {
                     self.ket_noi(ctx);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.ket_noi.is_some() {
-                        ui.label(format!("● Đang chạy · {:.0} hình/giây", self.hinh_moi_giay));
-                    } else {
-                        ui.label("○ Chưa kết nối");
-                    }
+                    self.ve_trang_thai(ui);
                 });
             });
         });
+    }
+
+    fn ve_chon_nguon(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label("Nguồn:");
+        egui::ComboBox::from_id_salt("loai_nguon")
+            .selected_text(self.loai_nguon.ten())
+            .show_ui(ui, |ui| {
+                for loai in [LoaiNguon::Webcam, LoaiNguon::Rtsp, LoaiNguon::File] {
+                    ui.selectable_value(&mut self.loai_nguon, loai, loai.ten());
+                }
+            });
+
+        match self.loai_nguon {
+            LoaiNguon::Webcam => {
+                let dang_hien = if self.ten_webcam.is_empty() {
+                    "(chưa có webcam)"
+                } else {
+                    self.ten_webcam.as_str()
+                };
+                egui::ComboBox::from_id_salt("ten_webcam")
+                    .width(220.0)
+                    .selected_text(dang_hien)
+                    .show_ui(ui, |ui| {
+                        for ten in &self.danh_sach_webcam {
+                            ui.selectable_value(&mut self.ten_webcam, ten.clone(), ten);
+                        }
+                    });
+
+                let dang_tim = self.dang_tim_webcam.is_some();
+                if ui
+                    .add_enabled(!dang_tim, egui::Button::new("Tìm lại"))
+                    .on_hover_text("Tìm lại các webcam đang cắm vào máy")
+                    .clicked()
+                {
+                    self.tim_webcam(ctx);
+                }
+            }
+            LoaiNguon::Rtsp => {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.dia_chi_rtsp)
+                        .desired_width(300.0)
+                        .hint_text("rtsp://tên:mật_khẩu@địa_chỉ/đường_dẫn"),
+                );
+            }
+            LoaiNguon::File => {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.duong_dan_file)
+                        .desired_width(260.0)
+                        .hint_text("Đường dẫn file video"),
+                );
+                if ui.button("Chọn file…").clicked() {
+                    let da_chon = rfd::FileDialog::new()
+                        .add_filter("Video", &["mp4", "avi", "mkv", "mov", "wmv"])
+                        .pick_file();
+                    if let Some(duong_dan) = da_chon {
+                        self.duong_dan_file = duong_dan.to_string_lossy().into_owned();
+                    }
+                }
+            }
+        }
+    }
+
+    fn ve_trang_thai(&self, ui: &mut egui::Ui) {
+        let Some(ket_noi) = &self.ket_noi else {
+            ui.label("○ Chưa kết nối");
+            return;
+        };
+        match &ket_noi.trang_thai {
+            SourceStatus::Connecting => {
+                ui.label("◌ Đang kết nối…");
+            }
+            SourceStatus::Running => {
+                ui.label(format!("● Đang chạy · {:.0} hình/giây", self.hinh_moi_giay));
+            }
+            SourceStatus::Disconnected { retry_in_secs, .. } => {
+                ui.colored_label(
+                    MAU_LOI,
+                    format!("Mất kết nối — thử lại sau {retry_in_secs}s"),
+                );
+            }
+            SourceStatus::Error(loi) => {
+                ui.colored_label(MAU_LOI, format!("Lỗi: {loi}"));
+            }
+        }
     }
 
     fn ve_cai_dat(&mut self, ctx: &egui::Context) {
@@ -282,11 +539,17 @@ impl CamCountApp {
                 });
 
                 ui.separator();
-                ui.label(format!("Đang thay đổi: {:.1}%", self.ti_le * 100.0));
-                if self.dang_chuyen_dong {
-                    ui.colored_label(egui::Color32::RED, "CÓ CHUYỂN ĐỘNG");
+                if !self.dang_co_hinh() {
+                    // Không có hình thì không khẳng định gì về chuyển động.
+                    ui.label("Đang thay đổi: —");
+                    ui.label("—");
                 } else {
-                    ui.label("Yên");
+                    ui.label(format!("Đang thay đổi: {:.1}%", self.ti_le * 100.0));
+                    if self.dang_chuyen_dong {
+                        ui.colored_label(MAU_LOI, "CÓ CHUYỂN ĐỘNG");
+                    } else {
+                        ui.label("Yên");
+                    }
                 }
 
                 ui.separator();
@@ -300,7 +563,7 @@ impl CamCountApp {
 
                 if let Some(canh_bao) = &self.canh_bao {
                     ui.separator();
-                    ui.colored_label(egui::Color32::RED, canh_bao);
+                    ui.colored_label(MAU_LOI, canh_bao);
                 }
             });
     }
@@ -309,7 +572,7 @@ impl CamCountApp {
         egui::TopBottomPanel::bottom("thanh_duoi").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("📷 Chụp ảnh").clicked() {
-                    if self.ket_noi.is_some() {
+                    if self.dang_co_hinh() {
                         self.gui_lenh(Command::CaptureNow);
                     } else {
                         self.ghi_nhat_ky("Chưa có hình để chụp".to_owned());
@@ -346,15 +609,14 @@ impl eframe::App for CamCountApp {
         self.ve_thanh_duoi(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(texture) = &self.texture {
-                ui.centered_and_justified(|ui| {
+            ui.centered_and_justified(|ui| match &self.texture {
+                Some(texture) => {
                     ui.add(egui::Image::new(texture).fit_to_exact_size(ui.available_size()));
-                });
-            } else {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Bấm \"Kết nối\" để xem hình từ camera");
-                });
-            }
+                }
+                None => {
+                    ui.label("Chọn nguồn rồi bấm \"Kết nối\" để xem hình");
+                }
+            });
         });
     }
 
