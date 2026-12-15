@@ -1,21 +1,37 @@
 use crate::frame::Frame;
+use ffmpeg_sidecar::child::FfmpegChild;
 use ffmpeg_sidecar::command::FfmpegCommand;
+use ffmpeg_sidecar::event::FfmpegEvent;
+use ffmpeg_sidecar::iter::FfmpegIterator;
 
-pub fn grab_one(device: &str) -> anyhow::Result<Frame> {
-    let mut child = FfmpegCommand::new_with_path("./ffmpeg.exe")
-        .hide_banner()
-        .format("dshow")
-        .input(format!("video={device}"))
-        .frames(1)
-        .rawvideo()
-        .spawn()?;
+pub struct FrameStream {
+    _child: FfmpegChild,
+    events: FfmpegIterator,
+}
 
-    let hinh = child
-        .iter()?
-        .filter_frames()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("ffmpeg không trả về hình nào"))?;
+impl FrameStream {
+    pub fn open(device: &str) -> anyhow::Result<FrameStream> {
+        let mut child = FfmpegCommand::new_with_path("./ffmpeg.exe")
+            .hide_banner()
+            .format("dshow")
+            .input(format!("video={device}"))
+            .rawvideo()
+            .spawn()?;
+        let events = child.iter()?;
+        Ok(FrameStream {
+            _child: child,
+            events,
+        })
+    }
 
-    Frame::from_raw(hinh.width, hinh.height, hinh.data)
-        .ok_or_else(|| anyhow::anyhow!("hình từ ffmpeg sai kích thước"))
+    pub fn next_frame(&mut self) -> Option<Frame> {
+        loop {
+            match self.events.next()? {
+                FfmpegEvent::OutputFrame(hinh) => {
+                    return Frame::from_raw(hinh.width, hinh.height, hinh.data);
+                }
+                _ => continue,
+            }
+        }
+    }
 }

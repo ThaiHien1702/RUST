@@ -15,27 +15,40 @@ fn main() -> eframe::Result {
 }
 
 #[derive(Default)]
-struct CamCountApp {}
+struct CamCountApp {
+    stream: Option<source::FrameStream>,
+    texture: Option<egui::TextureHandle>,
+}
 
 impl eframe::App for CamCountApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("CamCount");
-            ui.label("Xin chào từ Rust!");
-            if ui.button("Chụp thử").clicked() {
-                match source::grab_one("1080P Web Camera") {
-                    Ok(hinh) => {
-                        let ket_qua = image::save_buffer(
-                            "thu.jpg",
-                            &hinh.rgb,
-                            hinh.width,
-                            hinh.height,
-                            image::ColorType::Rgb8,
-                        );
-                        println!("Đã chụp {}x{}: {:?}", hinh.width, hinh.height, ket_qua);
-                    }
+            if self.stream.is_none() && ui.button("Kết nối").clicked() {
+                match source::FrameStream::open("1080P Web Camera") {
+                    Ok(stream) => self.stream = Some(stream),
                     Err(loi) => println!("Lỗi: {loi}"),
                 }
+            }
+
+            if let Some(stream) = &mut self.stream {
+                if let Some(hinh) = stream.next_frame() {
+                    let anh = egui::ColorImage::from_rgb(
+                        [hinh.width as usize, hinh.height as usize],
+                        &hinh.rgb,
+                    );
+                    match &mut self.texture {
+                        Some(texture) => texture.set(anh, egui::TextureOptions::LINEAR),
+                        None => {
+                            self.texture =
+                                Some(ctx.load_texture("camera", anh, egui::TextureOptions::LINEAR))
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
+
+            if let Some(texture) = &self.texture {
+                ui.add(egui::Image::new(texture).fit_to_exact_size(ui.available_size()));
             }
         });
     }
