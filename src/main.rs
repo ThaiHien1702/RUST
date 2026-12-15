@@ -1,8 +1,10 @@
 use eframe::egui;
+use std::path::Path;
 
 mod analysis;
 mod app;
 mod capture;
+mod config;
 mod cooldown;
 mod eventlog;
 mod frame;
@@ -17,7 +19,8 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             cai_phong_chu(&cc.egui_ctx);
-            Ok(Box::new(app::CamCountApp::new()))
+            let (cau_hinh, thong_bao) = config::Config::load(Path::new(app::TEP_CAU_HINH));
+            Ok(Box::new(app::CamCountApp::new(cau_hinh, thong_bao)))
         }),
     )
 }

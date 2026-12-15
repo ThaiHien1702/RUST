@@ -4,3 +4,4 @@ ffmpeg.exe
 *.onnx
 *.csv
 *.jpg
+config.toml

@@ -1,10 +1,9 @@
-use crate::capture;
+use crate::capture::{self, DaChup, NoiLuu};
 use crate::cooldown::Cooldown;
 use crate::frame::Frame;
 use crate::motion::MotionDetector;
-use crate::storage::CaptureKind;
+use crate::storage::{CaptureKind, LimitOutcome};
 use eframe::egui;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -14,19 +13,28 @@ pub enum Command {
     SetSensitivity(f32),
     SetAutoCapture(bool),
     SetCooldown(Duration),
+    /// Chụp ngay hình hiện tại (người dùng bấm nút).
+    CaptureNow,
 }
 
 /// Kết quả luồng phân tích gửi về giao diện.
 pub enum Event {
-    Motion { moving: bool, ratio: f32 },
-    Captured(Result<PathBuf, String>),
+    Motion {
+        moving: bool,
+        ratio: f32,
+    },
+    Captured {
+        kind: CaptureKind,
+        result: Result<DaChup, String>,
+    },
 }
 
-/// Tạo luồng phân tích: nhận hình, phát hiện chuyển động, tự chụp khi cần.
+/// Tạo luồng phân tích: nhận hình, phát hiện chuyển động, chụp và lưu ảnh.
 pub fn spawn(
     frames: Receiver<Arc<Frame>>,
     commands: Receiver<Command>,
     events: Sender<Event>,
+    noi_luu: NoiLuu,
     ctx: egui::Context,
 ) {
     std::thread::spawn(move || {
@@ -37,11 +45,13 @@ pub fn spawn(
         // Vòng lặp kết thúc khi luồng đọc hình dừng (đầu gửi bị hủy).
         while let Ok(hinh) = frames.recv() {
             // Nhận hết các lệnh đang chờ trước khi xử lý hình.
+            let mut chup_tay = false;
             while let Ok(lenh) = commands.try_recv() {
                 match lenh {
                     Command::SetSensitivity(gia_tri) => may_do.set_sensitivity(gia_tri),
                     Command::SetAutoCapture(bat) => tu_chup = bat,
                     Command::SetCooldown(khoang) => nghi.set_period(khoang),
+                    Command::CaptureNow => chup_tay = true,
                 }
             }
 
@@ -51,14 +61,32 @@ pub fn spawn(
                 ratio: may_do.ratio(),
             };
             if events.send(ket_qua).is_err() {
-                break; // Giao diện đã đóng.
+                return; // Giao diện đã đóng.
             }
 
+            // Chụp tay luôn được thực hiện; tự chụp phải qua khoảng nghỉ.
+            let mut can_chup = Vec::new();
+            if chup_tay {
+                can_chup.push(CaptureKind::Manual);
+            }
             if moving && tu_chup && nghi.ready(Instant::now()) {
-                let da_luu =
-                    capture::chup(&hinh, CaptureKind::Motion).map_err(|loi| loi.to_string());
-                if events.send(Event::Captured(da_luu)).is_err() {
-                    break;
+                can_chup.push(CaptureKind::Motion);
+            }
+
+            for kind in can_chup {
+                let result = capture::chup(&hinh, kind, &noi_luu).map_err(|loi| loi.to_string());
+
+                // Không lưu được, hoặc đầy mà không còn gì để xoá → dừng tự chụp.
+                let phai_dung = match &result {
+                    Err(_) => true,
+                    Ok(da_chup) => matches!(da_chup.gioi_han, LimitOutcome::StillOver { .. }),
+                };
+                if phai_dung {
+                    tu_chup = false;
+                }
+
+                if events.send(Event::Captured { kind, result }).is_err() {
+                    return;
                 }
             }
 
@@ -70,7 +98,8 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::{channel, sync_channel};
+    use std::path::Path;
+    use std::sync::mpsc::{SyncSender, channel, sync_channel};
 
     fn hinh(co_khoi_trang: bool) -> Arc<Frame> {
         let (rong, cao) = (640u32, 360u32);
@@ -86,12 +115,33 @@ mod tests {
         Arc::new(Frame::from_raw(rong, cao, rgb).unwrap())
     }
 
+    /// Khởi động luồng phân tích ghi vào thư mục tạm `tam`.
+    fn khoi_dong(
+        tam: &Path,
+        gioi_han_byte: u64,
+    ) -> (SyncSender<Arc<Frame>>, Sender<Command>, Receiver<Event>) {
+        let (gui_hinh, nhan_hinh) = sync_channel(32);
+        let (gui_lenh, nhan_lenh) = channel();
+        let (gui_su_kien, nhan_su_kien) = channel();
+        let noi_luu = NoiLuu {
+            thu_muc_anh: tam.join("captures"),
+            tep_su_kien: tam.join("events.csv"),
+            gioi_han_byte,
+        };
+        spawn(
+            nhan_hinh,
+            nhan_lenh,
+            gui_su_kien,
+            noi_luu,
+            egui::Context::default(),
+        );
+        (gui_hinh, gui_lenh, nhan_su_kien)
+    }
+
     #[test]
     fn luong_phan_tich_bao_chuyen_dong() {
-        let (gui_hinh, nhan_hinh) = sync_channel(16);
-        let (_gui_lenh, nhan_lenh) = channel();
-        let (gui_su_kien, nhan_su_kien) = channel();
-        spawn(nhan_hinh, nhan_lenh, gui_su_kien, egui::Context::default());
+        let tam = tempfile::tempdir().unwrap();
+        let (gui_hinh, _gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
 
         // 5 hình yên rồi 3 hình có khối trắng; tự chụp đang tắt nên không ghi gì ra đĩa.
         for _ in 0..5 {
@@ -106,7 +156,7 @@ mod tests {
             .iter()
             .map(|su_kien| match su_kien {
                 Event::Motion { moving, .. } => moving,
-                Event::Captured(_) => panic!("không được chụp khi tự chụp đang tắt"),
+                Event::Captured { .. } => panic!("không được chụp khi tự chụp đang tắt"),
             })
             .collect();
 
@@ -114,5 +164,69 @@ mod tests {
             ket_qua,
             [false, false, false, false, false, false, false, true]
         );
+        assert!(!tam.path().join("captures").exists());
+    }
+
+    #[test]
+    fn tu_chup_mot_lan_roi_nghi() {
+        let tam = tempfile::tempdir().unwrap();
+        let (gui_hinh, gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
+        gui_lenh.send(Command::SetAutoCapture(true)).unwrap();
+
+        gui_hinh.send(hinh(false)).unwrap();
+        for _ in 0..10 {
+            gui_hinh.send(hinh(true)).unwrap();
+        }
+        drop(gui_hinh);
+
+        // Chuyển động kéo dài nhiều hình nhưng khoảng nghỉ 5 giây chỉ cho chụp 1 lần.
+        let so_lan_chup = nhan_su_kien
+            .iter()
+            .filter(|su_kien| matches!(su_kien, Event::Captured { result: Ok(_), .. }))
+            .count();
+        assert_eq!(so_lan_chup, 1);
+    }
+
+    #[test]
+    fn chup_tay_theo_lenh() {
+        let tam = tempfile::tempdir().unwrap();
+        let (gui_hinh, gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
+
+        gui_lenh.send(Command::CaptureNow).unwrap();
+        gui_hinh.send(hinh(false)).unwrap();
+        drop(gui_hinh);
+
+        let da_chup_tay = nhan_su_kien.iter().any(|su_kien| {
+            matches!(
+                su_kien,
+                Event::Captured {
+                    kind: CaptureKind::Manual,
+                    result: Ok(_)
+                }
+            )
+        });
+        assert!(da_chup_tay);
+    }
+
+    #[test]
+    fn day_dia_thi_dung_tu_chup() {
+        let tam = tempfile::tempdir().unwrap();
+        // Giới hạn 10 byte: ảnh đầu tiên đã vượt, và nó còn mới nên không xoá được.
+        let (gui_hinh, gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10);
+        gui_lenh.send(Command::SetAutoCapture(true)).unwrap();
+        gui_lenh.send(Command::SetCooldown(Duration::ZERO)).unwrap();
+
+        gui_hinh.send(hinh(false)).unwrap();
+        for _ in 0..10 {
+            gui_hinh.send(hinh(true)).unwrap();
+        }
+        drop(gui_hinh);
+
+        // Không có khoảng nghỉ, nhưng tự chụp phải tự tắt sau ảnh đầu tiên.
+        let so_lan_chup = nhan_su_kien
+            .iter()
+            .filter(|su_kien| matches!(su_kien, Event::Captured { .. }))
+            .count();
+        assert_eq!(so_lan_chup, 1);
     }
 }
