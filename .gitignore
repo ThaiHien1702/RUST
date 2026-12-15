@@ -3,3 +3,4 @@ captures/
 ffmpeg.exe
 *.onnx
 *.csv
+*.jpg
