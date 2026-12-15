@@ -722,6 +722,7 @@ dependencies = [
  "eframe",
  "ffmpeg-sidecar",
  "image",
+ "tempfile",
 ]
 
 [[package]]

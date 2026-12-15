@@ -2,18 +2,25 @@ use crate::frame::Frame;
 use chrono::NaiveDateTime;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy)]
 pub enum CaptureKind {
     Motion,
     Manual,
 }
 
+impl CaptureKind {
+    /// Tên ngắn dùng trong tên file và trong nhật ký.
+    pub fn ten(self) -> &'static str {
+        match self {
+            CaptureKind::Motion => "motion",
+            CaptureKind::Manual => "manual",
+        }
+    }
+}
+
 pub fn capture_path(root: &Path, now: NaiveDateTime, kind: CaptureKind) -> PathBuf {
-    let hau_to = match kind {
-        CaptureKind::Motion => "motion",
-        CaptureKind::Manual => "manual",
-    };
     let thu_muc_ngay = now.format("%Y-%m-%d").to_string();
-    let ten_file = format!("{}_{}.jpg", now.format("%H%M%S_%3f"), hau_to);
+    let ten_file = format!("{}_{}.jpg", now.format("%H%M%S_%3f"), kind.ten());
 
     root.join(thu_muc_ngay).join(ten_file)
 }

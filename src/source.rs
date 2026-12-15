@@ -4,6 +4,7 @@ use ffmpeg_sidecar::child::FfmpegChild;
 use ffmpeg_sidecar::command::FfmpegCommand;
 use ffmpeg_sidecar::event::FfmpegEvent;
 use ffmpeg_sidecar::iter::FfmpegIterator;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TrySendError, sync_channel};
 
 pub struct FrameStream {
@@ -38,8 +39,16 @@ impl FrameStream {
     }
 }
 
-pub fn spawn_reader(device: String, ctx: egui::Context) -> Receiver<Frame> {
-    let (gui, nhan) = sync_channel(1);
+/// Hai đầu nhận hình: một cho giao diện, một cho luồng phân tích.
+pub struct ReaderOutputs {
+    pub ui: Receiver<Arc<Frame>>,
+    pub analysis: Receiver<Arc<Frame>>,
+}
+
+/// Tạo luồng đọc hình từ camera. Mỗi hình được chia cho cả giao diện và luồng phân tích.
+pub fn spawn_reader(device: String, ctx: egui::Context) -> ReaderOutputs {
+    let (gui_ui, nhan_ui) = sync_channel(1);
+    let (gui_phan_tich, nhan_phan_tich) = sync_channel(1);
 
     std::thread::spawn(move || {
         let mut stream = match FrameStream::open(&device) {
@@ -51,12 +60,19 @@ pub fn spawn_reader(device: String, ctx: egui::Context) -> Receiver<Frame> {
         };
 
         while let Some(hinh) = stream.next_frame() {
-            if let Err(TrySendError::Disconnected(_)) = gui.try_send(hinh) {
-                break;
+            let hinh = Arc::new(hinh);
+
+            // Bên nào chưa kịp lấy hình trước thì bỏ hình này, không chờ.
+            let _ = gui_phan_tich.try_send(Arc::clone(&hinh));
+            if let Err(TrySendError::Disconnected(_)) = gui_ui.try_send(hinh) {
+                break; // Giao diện đã đóng.
             }
             ctx.request_repaint();
         }
     });
 
-    nhan
+    ReaderOutputs {
+        ui: nhan_ui,
+        analysis: nhan_phan_tich,
+    }
 }

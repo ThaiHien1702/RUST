@@ -9,3 +9,6 @@ chrono = "0.4.46"
 eframe = "0.31"
 ffmpeg-sidecar = "2.7.1"
 image = "0.25.10"
+
+[dev-dependencies]
+tempfile = "3.27.0"
