@@ -1,8 +1,10 @@
 use crate::frame::Frame;
+use eframe::egui;
 use ffmpeg_sidecar::child::FfmpegChild;
 use ffmpeg_sidecar::command::FfmpegCommand;
 use ffmpeg_sidecar::event::FfmpegEvent;
 use ffmpeg_sidecar::iter::FfmpegIterator;
+use std::sync::mpsc::{Receiver, TrySendError, sync_channel};
 
 pub struct FrameStream {
     _child: FfmpegChild,
@@ -34,4 +36,27 @@ impl FrameStream {
             }
         }
     }
+}
+
+pub fn spawn_reader(device: String, ctx: egui::Context) -> Receiver<Frame> {
+    let (gui, nhan) = sync_channel(1);
+
+    std::thread::spawn(move || {
+        let mut stream = match FrameStream::open(&device) {
+            Ok(stream) => stream,
+            Err(loi) => {
+                println!("Lỗi: {loi}");
+                return;
+            }
+        };
+
+        while let Some(hinh) = stream.next_frame() {
+            if let Err(TrySendError::Disconnected(_)) = gui.try_send(hinh) {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+
+    nhan
 }
