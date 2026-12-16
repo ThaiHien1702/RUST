@@ -61,16 +61,21 @@ pub fn ffmpeg_input_args(kind: &SourceKind) -> Vec<String> {
     }
 }
 
-/// Tìm ffmpeg.exe cạnh file chạy của ứng dụng, rồi tới thư mục hiện tại.
 fn tim_ffmpeg() -> Option<PathBuf> {
+    tim_tep_kem_theo(TEN_FFMPEG)
+}
+
+/// Tìm một file đi kèm ứng dụng (ffmpeg.exe, file mô hình…): cạnh file chạy của
+/// ứng dụng trước, rồi tới thư mục hiện tại.
+pub fn tim_tep_kem_theo(ten: &str) -> Option<PathBuf> {
     let canh_ung_dung = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|thu_muc| thu_muc.join(TEN_FFMPEG)));
+        .and_then(|exe| exe.parent().map(|thu_muc| thu_muc.join(ten)));
     // Phải là đường dẫn đầy đủ: với tên trần "ffmpeg.exe", Windows chỉ tìm trong PATH
     // chứ không tìm ở thư mục hiện tại.
     let thu_muc_hien_tai = std::env::current_dir()
         .ok()
-        .map(|thu_muc| thu_muc.join(TEN_FFMPEG));
+        .map(|thu_muc| thu_muc.join(ten));
 
     [canh_ung_dung, thu_muc_hien_tai]
         .into_iter()

@@ -11,6 +11,7 @@ mod blob;
 mod capture;
 mod config;
 mod cooldown;
+mod detect;
 mod eventlog;
 mod frame;
 mod line;

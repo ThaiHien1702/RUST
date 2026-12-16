@@ -2,6 +2,7 @@ use crate::analysis::{self, Command, Event};
 use crate::blob::Blob;
 use crate::capture::{DaChup, NoiLuu};
 use crate::config::Config;
+use crate::detect::{self, ObjectCounter};
 use crate::line::Line;
 use crate::motion::{MASK_H, MASK_W};
 use crate::source::{self, ReaderHandle, SourceKind, SourceStatus};
@@ -28,6 +29,15 @@ const MAU_VACH: egui::Color32 = egui::Color32::from_rgb(0, 230, 120);
 const VACH_NGAN_NHAT: f32 = 0.05;
 /// Độ dài mũi tên chỉ chiều "Vào", theo toạ độ 0–1.
 const DAI_MUI_TEN: f32 = 0.08;
+
+/// Tình trạng của phần đếm bằng AI.
+enum TrangThaiAi {
+    DangNap(Receiver<Result<ObjectCounter, String>>),
+    /// Giữ bộ đếm ở đây cho tới khi luồng phân tích dùng tới nó (bước C5).
+    SanSang(#[allow(dead_code)] ObjectCounter),
+    /// Phần đếm tắt, kèm câu giải thích hiện cho người dùng.
+    Tat(String),
+}
 
 /// Người dùng đang ở bước nào của việc vẽ vạch.
 #[derive(Clone, Copy, PartialEq)]
@@ -76,6 +86,7 @@ pub struct CamCountApp {
     duong_dan_file: String,
     danh_sach_webcam: Vec<String>,
     dang_tim_webcam: Option<Receiver<Result<Vec<String>, String>>>,
+    ai: TrangThaiAi,
 
     ket_noi: Option<KetNoi>,
     texture: Option<egui::TextureHandle>,
@@ -135,6 +146,7 @@ impl CamCountApp {
             duong_dan_file,
             danh_sach_webcam: Vec::new(),
             dang_tim_webcam: None,
+            ai: nap_mo_hinh(ctx),
             ket_noi: None,
             texture: None,
             hien_vung_chuyen_dong: false,
@@ -316,6 +328,7 @@ impl CamCountApp {
     /// Lấy hình mới, trạng thái và các sự kiện từ luồng nền. Không bao giờ chờ.
     fn nhan_du_lieu(&mut self, ctx: &egui::Context) {
         self.nhan_danh_sach_webcam();
+        self.nhan_mo_hinh();
 
         let mut hinh_moi = None;
         let mut su_kien_moi = Vec::new();
@@ -392,6 +405,32 @@ impl CamCountApp {
             None => {
                 self.lop_phu =
                     Some(ctx.load_texture("vung_chuyen_dong", anh, egui::TextureOptions::NEAREST))
+            }
+        }
+    }
+
+    /// Xem luồng nạp mô hình đã xong chưa.
+    fn nhan_mo_hinh(&mut self) {
+        let TrangThaiAi::DangNap(nhan) = &self.ai else {
+            return;
+        };
+        let Ok(ket_qua) = nhan.try_recv() else {
+            return;
+        };
+
+        match ket_qua {
+            Ok(bo_dem) => {
+                self.ghi_nhat_ky(format!(
+                    "Đã nạp {}: đầu vào {:?}, đầu ra {:?}",
+                    detect::TEN_MO_HINH,
+                    bo_dem.input_shape(),
+                    bo_dem.output_shape()
+                ));
+                self.ai = TrangThaiAi::SanSang(bo_dem);
+            }
+            Err(loi) => {
+                self.ghi_nhat_ky(format!("Phần đếm bằng AI đang tắt: {loi}"));
+                self.ai = TrangThaiAi::Tat(loi);
             }
         }
     }
@@ -674,6 +713,20 @@ impl CamCountApp {
                 self.ve_khung_qua_vach(ui);
 
                 ui.separator();
+                ui.heading("Đếm bằng AI");
+                match &self.ai {
+                    TrangThaiAi::DangNap(_) => {
+                        ui.label("Đang nạp mô hình…");
+                    }
+                    TrangThaiAi::SanSang(_) => {
+                        ui.label("Mô hình đã sẵn sàng");
+                    }
+                    TrangThaiAi::Tat(ly_do) => {
+                        ui.colored_label(MAU_LOI, format!("{ly_do} — phần đếm đang tắt"));
+                    }
+                }
+
+                ui.separator();
                 ui.heading("Lưu trữ");
                 ui.label(format!("Ảnh hôm nay: {}", self.dung_luong.today));
                 ui.label(format!(
@@ -915,6 +968,23 @@ impl eframe::App for CamCountApp {
             let _ = self.cau_hinh.save(Path::new(TEP_CAU_HINH));
         }
     }
+}
+
+/// Nạp mô hình AI ở một luồng riêng, vì việc này mất một lúc và cửa sổ không nên đứng chờ.
+fn nap_mo_hinh(ctx: &egui::Context) -> TrangThaiAi {
+    let Some(tep) = source::tim_tep_kem_theo(detect::TEN_MO_HINH) else {
+        return TrangThaiAi::Tat(format!("Không tìm thấy {}", detect::TEN_MO_HINH));
+    };
+
+    let (gui, nhan) = channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let ket_qua = ObjectCounter::load(&tep)
+            .map_err(|loi| format!("Không nạp được {}: {loi}", detect::TEN_MO_HINH));
+        let _ = gui.send(ket_qua);
+        ctx.request_repaint();
+    });
+    TrangThaiAi::DangNap(nhan)
 }
 
 /// Khung lớn nhất nằm giữa `vung`, giữ đúng tỉ lệ rộng/cao của hình.
