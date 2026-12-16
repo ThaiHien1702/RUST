@@ -1,6 +1,7 @@
 use crate::analysis::{self, Command, Event};
 use crate::capture::{DaChup, NoiLuu};
 use crate::config::Config;
+use crate::motion::{MASK_H, MASK_W};
 use crate::source::{self, ReaderHandle, SourceKind, SourceStatus};
 use crate::storage::{self, CaptureKind, LimitOutcome, Usage};
 use eframe::egui;
@@ -15,6 +16,8 @@ const SO_DONG_NHAT_KY: usize = 50;
 /// Chờ bấy lâu sau lần đổi cài đặt cuối rồi mới ghi file, để kéo thanh trượt không ghi liên tục.
 const CHO_TRUOC_KHI_LUU: Duration = Duration::from_millis(500);
 const MAU_LOI: egui::Color32 = egui::Color32::from_rgb(200, 40, 40);
+/// Màu tô vùng chuyển động: đỏ, trong suốt một phần để vẫn nhìn thấy hình bên dưới.
+const MAU_VUNG_CHUYEN_DONG: [u8; 4] = [255, 0, 0, 110];
 
 /// Liên lạc với các luồng nền, có từ lúc bấm "Kết nối". Hủy nó là ngắt nguồn hình.
 struct KetNoi {
@@ -57,6 +60,9 @@ pub struct CamCountApp {
 
     ket_noi: Option<KetNoi>,
     texture: Option<egui::TextureHandle>,
+    /// Bật thì luồng phân tích gửi mặt nạ về và nó được tô đỏ lên hình.
+    hien_vung_chuyen_dong: bool,
+    lop_phu: Option<egui::TextureHandle>,
     nhat_ky: VecDeque<String>,
     canh_bao: Option<String>,
 
@@ -104,6 +110,8 @@ impl CamCountApp {
             dang_tim_webcam: None,
             ket_noi: None,
             texture: None,
+            hien_vung_chuyen_dong: false,
+            lop_phu: None,
             nhat_ky: VecDeque::new(),
             canh_bao: None,
             dang_chuyen_dong: false,
@@ -193,12 +201,14 @@ impl CamCountApp {
         self.gui_lenh(Command::SetCooldown(Duration::from_secs(
             self.cau_hinh.cooldown_secs,
         )));
+        self.gui_lenh(Command::SetShowMask(self.hien_vung_chuyen_dong));
         self.ghi_nhat_ky(format!("Kết nối tới {}", nguon.mo_ta()));
     }
 
     fn ngat(&mut self) {
         self.ket_noi = None; // Hủy tay cầm → luồng đọc dừng, ffmpeg bị tắt.
         self.texture = None;
+        self.lop_phu = None;
         self.dang_chuyen_dong = false;
         self.ti_le = 0.0;
         self.hinh_moi_giay = 0.0;
@@ -285,6 +295,7 @@ impl CamCountApp {
                     self.ti_le = ratio;
                 }
                 Event::Captured { kind, result } => self.xu_ly_da_chup(kind, result),
+                Event::Mask(mat_na) => self.nhan_mat_na(ctx, &mat_na),
             }
         }
 
@@ -293,6 +304,23 @@ impl CamCountApp {
             self.hinh_moi_giay = self.so_hinh as f32 / da_qua;
             self.so_hinh = 0;
             self.moc = Instant::now();
+        }
+    }
+
+    /// Đổi mặt nạ thành một tấm ảnh trong suốt, chỗ có chuyển động thì đỏ.
+    fn nhan_mat_na(&mut self, ctx: &egui::Context, mat_na: &[bool]) {
+        // Mặt nạ có thể tới muộn, sau khi người dùng đã bỏ chọn ô hiển thị.
+        if !self.hien_vung_chuyen_dong || mat_na.len() != MASK_W * MASK_H {
+            return;
+        }
+        let anh = anh_tu_mat_na(mat_na);
+        // NEAREST: phóng to giữ nguyên từng ô vuông, không làm nhoè mép.
+        match &mut self.lop_phu {
+            Some(lop_phu) => lop_phu.set(anh, egui::TextureOptions::NEAREST),
+            None => {
+                self.lop_phu =
+                    Some(ctx.load_texture("vung_chuyen_dong", anh, egui::TextureOptions::NEAREST))
+            }
         }
     }
 
@@ -338,6 +366,7 @@ impl CamCountApp {
                 let da_bao = std::mem::replace(&mut ket_noi.da_bao_mat_ket_noi, true);
                 self.dang_chuyen_dong = false;
                 self.ti_le = 0.0;
+                self.lop_phu = None;
                 if !da_bao {
                     self.ghi_nhat_ky(format!("Mất kết nối: {reason}. Đang tự thử lại…"));
                 }
@@ -538,6 +567,16 @@ impl CamCountApp {
                     }
                 });
 
+                if ui
+                    .checkbox(&mut self.hien_vung_chuyen_dong, "Hiện vùng chuyển động")
+                    .changed()
+                {
+                    self.gui_lenh(Command::SetShowMask(self.hien_vung_chuyen_dong));
+                    if !self.hien_vung_chuyen_dong {
+                        self.lop_phu = None;
+                    }
+                }
+
                 ui.separator();
                 if !self.dang_co_hinh() {
                     // Không có hình thì không khẳng định gì về chuyển động.
@@ -609,14 +648,19 @@ impl eframe::App for CamCountApp {
         self.ve_thanh_duoi(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.centered_and_justified(|ui| match &self.texture {
-                Some(texture) => {
-                    ui.add(egui::Image::new(texture).fit_to_exact_size(ui.available_size()));
-                }
-                None => {
+            let Some(texture) = &self.texture else {
+                ui.centered_and_justified(|ui| {
                     ui.label("Chọn nguồn rồi bấm \"Kết nối\" để xem hình");
-                }
-            });
+                });
+                return;
+            };
+
+            // Tự tính khung vẽ để lớp phủ nằm trùng khít lên hình.
+            let khung = khung_vua_khit(texture.size_vec2(), ui.available_rect_before_wrap());
+            egui::Image::new(texture).paint_at(ui, khung);
+            if let Some(lop_phu) = &self.lop_phu {
+                egui::Image::new(lop_phu).paint_at(ui, khung);
+            }
         });
     }
 
@@ -626,6 +670,26 @@ impl eframe::App for CamCountApp {
             let _ = self.cau_hinh.save(Path::new(TEP_CAU_HINH));
         }
     }
+}
+
+/// Khung lớn nhất nằm giữa `vung`, giữ đúng tỉ lệ rộng/cao của hình.
+fn khung_vua_khit(co_hinh: egui::Vec2, vung: egui::Rect) -> egui::Rect {
+    if co_hinh.x <= 0.0 || co_hinh.y <= 0.0 {
+        return vung;
+    }
+    let ti_le = (vung.width() / co_hinh.x).min(vung.height() / co_hinh.y);
+    egui::Rect::from_center_size(vung.center(), co_hinh * ti_le)
+}
+
+/// Ảnh `MASK_W × MASK_H`: ô `true` tô màu vùng chuyển động, ô `false` trong suốt.
+fn anh_tu_mat_na(mat_na: &[bool]) -> egui::ColorImage {
+    let mut rgba = vec![0u8; mat_na.len() * 4];
+    for (diem, o) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(mat_na) {
+        if *o {
+            *diem = MAU_VUNG_CHUYEN_DONG;
+        }
+    }
+    egui::ColorImage::from_rgba_unmultiplied([MASK_W, MASK_H], &rgba)
 }
 
 fn ten_file(duong_dan: &Path) -> String {
@@ -650,6 +714,33 @@ fn doc_dung_luong(so_byte: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn khung_giu_ti_le_va_nam_giua() {
+        let vung = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(800.0, 300.0));
+        // Hình 4:3 trong vùng rộng: cao hết cỡ, hai bên chừa trống.
+        let khung = khung_vua_khit(egui::vec2(640.0, 480.0), vung);
+        assert_eq!(khung.size(), egui::vec2(400.0, 300.0));
+        assert_eq!(khung.center(), vung.center());
+
+        // Vùng hẹp: rộng hết cỡ.
+        let vung = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(320.0, 900.0));
+        assert_eq!(
+            khung_vua_khit(egui::vec2(640.0, 480.0), vung).size(),
+            egui::vec2(320.0, 240.0)
+        );
+    }
+
+    #[test]
+    fn anh_mat_na_do_o_bat_trong_suot_o_tat() {
+        let mut mat_na = vec![false; MASK_W * MASK_H];
+        mat_na[1] = true;
+        let anh = anh_tu_mat_na(&mat_na);
+        assert_eq!(anh.size, [MASK_W, MASK_H]);
+        assert_eq!(anh.pixels[0], egui::Color32::TRANSPARENT);
+        assert_eq!(anh.pixels[1].a(), MAU_VUNG_CHUYEN_DONG[3]);
+        assert!(anh.pixels[1].r() > 0 && anh.pixels[1].g() == 0);
+    }
 
     #[test]
     fn doc_dung_luong_mb_va_gb() {

@@ -14,6 +14,7 @@ const SO_HINH_LIEN_TIEP: u32 = 3;
 pub struct MotionDetector {
     sensitivity: f32,
     nen: Vec<f32>,
+    mat_na: Vec<bool>,
     ti_le: f32,
     lien_tiep: u32,
 }
@@ -24,6 +25,7 @@ impl MotionDetector {
         MotionDetector {
             sensitivity,
             nen: Vec::new(),
+            mat_na: vec![false; MASK_W * MASK_H],
             ti_le: 0.0,
             lien_tiep: 0,
         }
@@ -38,6 +40,12 @@ impl MotionDetector {
         self.ti_le
     }
 
+    /// Mặt nạ của hình gần nhất: `MASK_W * MASK_H` ô, xếp từng hàng từ trên xuống.
+    /// `true` = điểm đó khác nền.
+    pub fn mask(&self) -> &[bool] {
+        &self.mat_na
+    }
+
     /// Đưa vào một hình mới. Trả về `true` khi đang có chuyển động.
     pub fn update(&mut self, frame: &Frame) -> bool {
         let xam = thu_nho_den_trang(frame);
@@ -49,8 +57,9 @@ impl MotionDetector {
         }
 
         let mut so_diem_khac = 0;
-        for (nen, moi) in self.nen.iter_mut().zip(&xam) {
-            if (*moi - *nen).abs() > NGUONG_DIEM_ANH {
+        for ((nen, moi), o) in self.nen.iter_mut().zip(&xam).zip(&mut self.mat_na) {
+            *o = (*moi - *nen).abs() > NGUONG_DIEM_ANH;
+            if *o {
                 so_diem_khac += 1;
             }
             *nen = *nen * (1.0 - HE_SO_NEN) + *moi * HE_SO_NEN;
@@ -128,6 +137,37 @@ mod tests {
         assert!(!may_do.update(&hinh(320, 180)));
         assert!(may_do.update(&hinh(320, 180)));
         assert!((may_do.ratio() - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn mat_na_dung_kich_thuoc() {
+        let mut may_do = MotionDetector::new(0.02);
+        // Chưa có hình nào: mặt nạ đã đủ kích thước và toàn `false`.
+        assert_eq!(may_do.mask().len(), MASK_W * MASK_H);
+        assert!(may_do.mask().iter().all(|o| !o));
+
+        may_do.update(&hinh(0, 0));
+        may_do.update(&hinh(0, 0));
+        assert_eq!(may_do.mask().len(), MASK_W * MASK_H);
+        assert!(may_do.mask().iter().all(|o| !o));
+    }
+
+    #[test]
+    fn mat_na_co_khoi_trang() {
+        let mut may_do = MotionDetector::new(0.02);
+        for _ in 0..5 {
+            may_do.update(&hinh(0, 0));
+        }
+        // Khối trắng 320×180 trên hình 640×360 = nửa trái của nửa trên mặt nạ.
+        may_do.update(&hinh(320, 180));
+
+        let mat_na = may_do.mask();
+        let so_o_bat = mat_na.iter().filter(|o| **o).count();
+        assert_eq!(so_o_bat, MASK_W * MASK_H / 4);
+        assert!(mat_na[0]); // góc trên trái: trong khối
+        assert!(mat_na[(MASK_H / 2 - 1) * MASK_W + MASK_W / 2 - 1]); // góc dưới phải của khối
+        assert!(!mat_na[MASK_W / 2]); // ngay bên phải khối
+        assert!(!mat_na[(MASK_H / 2) * MASK_W]); // ngay bên dưới khối
     }
 
     #[test]

@@ -15,6 +15,8 @@ pub enum Command {
     SetCooldown(Duration),
     /// Chụp ngay hình hiện tại (người dùng bấm nút).
     CaptureNow,
+    /// Bật/tắt việc gửi mặt nạ chuyển động về giao diện.
+    SetShowMask(bool),
 }
 
 /// Kết quả luồng phân tích gửi về giao diện.
@@ -27,6 +29,8 @@ pub enum Event {
         kind: CaptureKind,
         result: Result<DaChup, String>,
     },
+    /// Mặt nạ chuyển động của hình vừa xử lý (`MASK_W * MASK_H` ô).
+    Mask(Vec<bool>),
 }
 
 /// Tạo luồng phân tích: nhận hình, phát hiện chuyển động, chụp và lưu ảnh.
@@ -41,6 +45,7 @@ pub fn spawn(
         let mut may_do = MotionDetector::new(0.02);
         let mut nghi = Cooldown::new(Duration::from_secs(5));
         let mut tu_chup = false;
+        let mut gui_mat_na = false;
 
         // Vòng lặp kết thúc khi luồng đọc hình dừng (đầu gửi bị hủy).
         while let Ok(hinh) = frames.recv() {
@@ -52,6 +57,7 @@ pub fn spawn(
                     Command::SetAutoCapture(bat) => tu_chup = bat,
                     Command::SetCooldown(khoang) => nghi.set_period(khoang),
                     Command::CaptureNow => chup_tay = true,
+                    Command::SetShowMask(bat) => gui_mat_na = bat,
                 }
             }
 
@@ -62,6 +68,10 @@ pub fn spawn(
             };
             if events.send(ket_qua).is_err() {
                 return; // Giao diện đã đóng.
+            }
+            // `to_vec()` chép mặt nạ ra một bản riêng để gửi đi; bản gốc vẫn ở lại máy dò.
+            if gui_mat_na && events.send(Event::Mask(may_do.mask().to_vec())).is_err() {
+                return;
             }
 
             // Chụp tay luôn được thực hiện; tự chụp phải qua khoảng nghỉ.
@@ -157,6 +167,7 @@ mod tests {
             .map(|su_kien| match su_kien {
                 Event::Motion { moving, .. } => moving,
                 Event::Captured { .. } => panic!("không được chụp khi tự chụp đang tắt"),
+                Event::Mask(_) => panic!("không được gửi mặt nạ khi chưa bật"),
             })
             .collect();
 
@@ -165,6 +176,37 @@ mod tests {
             [false, false, false, false, false, false, false, true]
         );
         assert!(!tam.path().join("captures").exists());
+    }
+
+    #[test]
+    fn gui_mat_na_khi_duoc_bat() {
+        let tam = tempfile::tempdir().unwrap();
+        let (gui_hinh, gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
+        gui_lenh.send(Command::SetShowMask(true)).unwrap();
+
+        for _ in 0..3 {
+            gui_hinh.send(hinh(false)).unwrap();
+        }
+        gui_hinh.send(hinh(true)).unwrap();
+        drop(gui_hinh);
+
+        let cac_mat_na: Vec<Vec<bool>> = nhan_su_kien
+            .iter()
+            .filter_map(|su_kien| match su_kien {
+                Event::Mask(mat_na) => Some(mat_na),
+                _ => None,
+            })
+            .collect();
+
+        // Mỗi hình một mặt nạ; chỉ hình cuối (có khối trắng 25%) mới có ô bật.
+        assert_eq!(cac_mat_na.len(), 4);
+        let so_o = crate::motion::MASK_W * crate::motion::MASK_H;
+        for mat_na in &cac_mat_na[..3] {
+            assert_eq!(mat_na.len(), so_o);
+            assert!(mat_na.iter().all(|o| !o));
+        }
+        let so_o_bat = cac_mat_na[3].iter().filter(|o| **o).count();
+        assert_eq!(so_o_bat, so_o / 4);
     }
 
     #[test]
