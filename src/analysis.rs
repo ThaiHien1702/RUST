@@ -1,7 +1,8 @@
+use crate::blob::{self, Blob};
 use crate::capture::{self, DaChup, NoiLuu};
 use crate::cooldown::Cooldown;
 use crate::frame::Frame;
-use crate::motion::MotionDetector;
+use crate::motion::{MASK_H, MASK_W, MotionDetector};
 use crate::storage::{CaptureKind, LimitOutcome};
 use eframe::egui;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ pub enum Command {
     SetCooldown(Duration),
     /// Chụp ngay hình hiện tại (người dùng bấm nút).
     CaptureNow,
-    /// Bật/tắt việc gửi mặt nạ chuyển động về giao diện.
+    /// Bật/tắt việc gửi mặt nạ chuyển động và các cụm về giao diện.
     SetShowMask(bool),
 }
 
@@ -31,6 +32,8 @@ pub enum Event {
     },
     /// Mặt nạ chuyển động của hình vừa xử lý (`MASK_W * MASK_H` ô).
     Mask(Vec<bool>),
+    /// Các cụm chuyển động tìm được trên mặt nạ đó.
+    Blobs(Vec<Blob>),
 }
 
 /// Tạo luồng phân tích: nhận hình, phát hiện chuyển động, chụp và lưu ảnh.
@@ -70,8 +73,14 @@ pub fn spawn(
                 return; // Giao diện đã đóng.
             }
             // `to_vec()` chép mặt nạ ra một bản riêng để gửi đi; bản gốc vẫn ở lại máy dò.
-            if gui_mat_na && events.send(Event::Mask(may_do.mask().to_vec())).is_err() {
-                return;
+            if gui_mat_na {
+                let mat_na = may_do.mask();
+                let cac_cum = blob::find_blobs(mat_na, MASK_W, MASK_H, blob::DIEN_TICH_NHO_NHAT);
+                if events.send(Event::Mask(mat_na.to_vec())).is_err()
+                    || events.send(Event::Blobs(cac_cum)).is_err()
+                {
+                    return;
+                }
             }
 
             // Chụp tay luôn được thực hiện; tự chụp phải qua khoảng nghỉ.
@@ -167,7 +176,9 @@ mod tests {
             .map(|su_kien| match su_kien {
                 Event::Motion { moving, .. } => moving,
                 Event::Captured { .. } => panic!("không được chụp khi tự chụp đang tắt"),
-                Event::Mask(_) => panic!("không được gửi mặt nạ khi chưa bật"),
+                Event::Mask(_) | Event::Blobs(_) => {
+                    panic!("không được gửi mặt nạ hay cụm khi chưa bật")
+                }
             })
             .collect();
 
@@ -190,13 +201,15 @@ mod tests {
         gui_hinh.send(hinh(true)).unwrap();
         drop(gui_hinh);
 
-        let cac_mat_na: Vec<Vec<bool>> = nhan_su_kien
-            .iter()
-            .filter_map(|su_kien| match su_kien {
-                Event::Mask(mat_na) => Some(mat_na),
-                _ => None,
-            })
-            .collect();
+        let mut cac_mat_na = Vec::new();
+        let mut cac_lan_tim_cum = Vec::new();
+        for su_kien in nhan_su_kien.iter() {
+            match su_kien {
+                Event::Mask(mat_na) => cac_mat_na.push(mat_na),
+                Event::Blobs(cac_cum) => cac_lan_tim_cum.push(cac_cum),
+                _ => {}
+            }
+        }
 
         // Mỗi hình một mặt nạ; chỉ hình cuối (có khối trắng 25%) mới có ô bật.
         assert_eq!(cac_mat_na.len(), 4);
@@ -207,6 +220,18 @@ mod tests {
         }
         let so_o_bat = cac_mat_na[3].iter().filter(|o| **o).count();
         assert_eq!(so_o_bat, so_o / 4);
+
+        // Cụm cũng vậy: ba hình đầu không có, hình cuối có đúng một cụm ở góc trên trái.
+        assert_eq!(cac_lan_tim_cum.len(), 4);
+        assert!(
+            cac_lan_tim_cum[..3]
+                .iter()
+                .all(|cac_cum| cac_cum.is_empty())
+        );
+        assert_eq!(cac_lan_tim_cum[3].len(), 1);
+        let cum = &cac_lan_tim_cum[3][0];
+        assert_eq!(cum.area as usize, so_o / 4);
+        assert_eq!((cum.x1, cum.y1, cum.x2, cum.y2), (0.0, 0.0, 0.5, 0.5));
     }
 
     #[test]

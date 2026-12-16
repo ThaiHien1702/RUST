@@ -1,4 +1,5 @@
 use crate::analysis::{self, Command, Event};
+use crate::blob::Blob;
 use crate::capture::{DaChup, NoiLuu};
 use crate::config::Config;
 use crate::motion::{MASK_H, MASK_W};
@@ -18,6 +19,7 @@ const CHO_TRUOC_KHI_LUU: Duration = Duration::from_millis(500);
 const MAU_LOI: egui::Color32 = egui::Color32::from_rgb(200, 40, 40);
 /// Màu tô vùng chuyển động: đỏ, trong suốt một phần để vẫn nhìn thấy hình bên dưới.
 const MAU_VUNG_CHUYEN_DONG: [u8; 4] = [255, 0, 0, 110];
+const MAU_KHUNG_CUM: egui::Color32 = egui::Color32::from_rgb(255, 220, 0);
 
 /// Liên lạc với các luồng nền, có từ lúc bấm "Kết nối". Hủy nó là ngắt nguồn hình.
 struct KetNoi {
@@ -63,6 +65,8 @@ pub struct CamCountApp {
     /// Bật thì luồng phân tích gửi mặt nạ về và nó được tô đỏ lên hình.
     hien_vung_chuyen_dong: bool,
     lop_phu: Option<egui::TextureHandle>,
+    /// Các cụm chuyển động của hình gần nhất, để vẽ khung.
+    cac_cum: Vec<Blob>,
     nhat_ky: VecDeque<String>,
     canh_bao: Option<String>,
 
@@ -112,6 +116,7 @@ impl CamCountApp {
             texture: None,
             hien_vung_chuyen_dong: false,
             lop_phu: None,
+            cac_cum: Vec::new(),
             nhat_ky: VecDeque::new(),
             canh_bao: None,
             dang_chuyen_dong: false,
@@ -209,6 +214,7 @@ impl CamCountApp {
         self.ket_noi = None; // Hủy tay cầm → luồng đọc dừng, ffmpeg bị tắt.
         self.texture = None;
         self.lop_phu = None;
+        self.cac_cum.clear();
         self.dang_chuyen_dong = false;
         self.ti_le = 0.0;
         self.hinh_moi_giay = 0.0;
@@ -296,6 +302,11 @@ impl CamCountApp {
                 }
                 Event::Captured { kind, result } => self.xu_ly_da_chup(kind, result),
                 Event::Mask(mat_na) => self.nhan_mat_na(ctx, &mat_na),
+                Event::Blobs(cac_cum) => {
+                    if self.hien_vung_chuyen_dong {
+                        self.cac_cum = cac_cum;
+                    }
+                }
             }
         }
 
@@ -367,6 +378,7 @@ impl CamCountApp {
                 self.dang_chuyen_dong = false;
                 self.ti_le = 0.0;
                 self.lop_phu = None;
+                self.cac_cum.clear();
                 if !da_bao {
                     self.ghi_nhat_ky(format!("Mất kết nối: {reason}. Đang tự thử lại…"));
                 }
@@ -574,6 +586,7 @@ impl CamCountApp {
                     self.gui_lenh(Command::SetShowMask(self.hien_vung_chuyen_dong));
                     if !self.hien_vung_chuyen_dong {
                         self.lop_phu = None;
+                        self.cac_cum.clear();
                     }
                 }
 
@@ -661,6 +674,14 @@ impl eframe::App for CamCountApp {
             if let Some(lop_phu) = &self.lop_phu {
                 egui::Image::new(lop_phu).paint_at(ui, khung);
             }
+            for cum in &self.cac_cum {
+                ui.painter().rect_stroke(
+                    khung_cua_cum(cum, khung),
+                    0.0,
+                    egui::Stroke::new(2.0_f32, MAU_KHUNG_CUM),
+                    egui::StrokeKind::Inside,
+                );
+            }
         });
     }
 
@@ -679,6 +700,12 @@ fn khung_vua_khit(co_hinh: egui::Vec2, vung: egui::Rect) -> egui::Rect {
     }
     let ti_le = (vung.width() / co_hinh.x).min(vung.height() / co_hinh.y);
     egui::Rect::from_center_size(vung.center(), co_hinh * ti_le)
+}
+
+/// Đổi khung bao của cụm (toạ độ 0–1) sang toạ độ màn hình trong `khung` của hình.
+fn khung_cua_cum(cum: &Blob, khung: egui::Rect) -> egui::Rect {
+    let diem = |x: f32, y: f32| khung.min + egui::vec2(x * khung.width(), y * khung.height());
+    egui::Rect::from_min_max(diem(cum.x1, cum.y1), diem(cum.x2, cum.y2))
 }
 
 /// Ảnh `MASK_W × MASK_H`: ô `true` tô màu vùng chuyển động, ô `false` trong suốt.
@@ -729,6 +756,23 @@ mod tests {
             khung_vua_khit(egui::vec2(640.0, 480.0), vung).size(),
             egui::vec2(320.0, 240.0)
         );
+    }
+
+    #[test]
+    fn khung_cum_theo_khung_hinh() {
+        let khung = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(400.0, 300.0));
+        let cum = Blob {
+            x1: 0.25,
+            y1: 0.5,
+            x2: 0.75,
+            y2: 1.0,
+            cx: 0.5,
+            cy: 0.75,
+            area: 1,
+        };
+        let o = khung_cua_cum(&cum, khung);
+        assert_eq!(o.min, egui::pos2(200.0, 200.0));
+        assert_eq!(o.max, egui::pos2(400.0, 350.0));
     }
 
     #[test]

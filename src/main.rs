@@ -7,6 +7,7 @@ use std::path::Path;
 
 mod analysis;
 mod app;
+mod blob;
 mod capture;
 mod config;
 mod cooldown;
