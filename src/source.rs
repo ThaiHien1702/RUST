@@ -131,6 +131,7 @@ struct FrameStream {
 impl FrameStream {
     fn open(ffmpeg: &Path, kind: &SourceKind) -> anyhow::Result<(FfmpegChild, FrameStream)> {
         let mut child = FfmpegCommand::new_with_path(ffmpeg)
+            .create_no_window()
             .hide_banner()
             .args(ffmpeg_input_args(kind))
             .rawvideo()

@@ -1,3 +1,7 @@
+// Bản phát hành (release) chạy không kèm cửa sổ dòng lệnh màu đen.
+// Bản debug vẫn giữ cửa sổ đó để xem thông báo lỗi khi đang viết code.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use eframe::egui;
 use std::path::Path;
 
