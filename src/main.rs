@@ -16,6 +16,7 @@ mod frame;
 mod motion;
 mod source;
 mod storage;
+mod track;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions::default();

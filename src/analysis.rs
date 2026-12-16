@@ -4,6 +4,7 @@ use crate::cooldown::Cooldown;
 use crate::frame::Frame;
 use crate::motion::{MASK_H, MASK_W, MotionDetector};
 use crate::storage::{CaptureKind, LimitOutcome};
+use crate::track::{self, Track, Tracker};
 use eframe::egui;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
@@ -34,6 +35,8 @@ pub enum Event {
     Mask(Vec<bool>),
     /// Các cụm chuyển động tìm được trên mặt nạ đó.
     Blobs(Vec<Blob>),
+    /// Các vật đang được theo dõi, kèm số định danh.
+    Tracks(Vec<Track>),
 }
 
 /// Tạo luồng phân tích: nhận hình, phát hiện chuyển động, chụp và lưu ảnh.
@@ -49,6 +52,7 @@ pub fn spawn(
         let mut nghi = Cooldown::new(Duration::from_secs(5));
         let mut tu_chup = false;
         let mut gui_mat_na = false;
+        let mut may_theo_doi = Tracker::new(track::KHOANG_CACH_LON_NHAT, track::SO_HINH_MAT_DAU);
 
         // Vòng lặp kết thúc khi luồng đọc hình dừng (đầu gửi bị hủy).
         while let Ok(hinh) = frames.recv() {
@@ -73,14 +77,18 @@ pub fn spawn(
                 return; // Giao diện đã đóng.
             }
             // `to_vec()` chép mặt nạ ra một bản riêng để gửi đi; bản gốc vẫn ở lại máy dò.
-            if gui_mat_na {
-                let mat_na = may_do.mask();
-                let cac_cum = blob::find_blobs(mat_na, MASK_W, MASK_H, blob::DIEN_TICH_NHO_NHAT);
-                if events.send(Event::Mask(mat_na.to_vec())).is_err()
+            // Theo dõi chạy ở mọi hình, kể cả khi không hiển thị, để số định danh liền mạch.
+            let mat_na = may_do.mask();
+            let cac_cum = blob::find_blobs(mat_na, MASK_W, MASK_H, blob::DIEN_TICH_NHO_NHAT);
+            let cac_tam: Vec<(f32, f32)> = cac_cum.iter().map(|cum| (cum.cx, cum.cy)).collect();
+            let cac_vat = may_theo_doi.update(&cac_tam);
+
+            if gui_mat_na
+                && (events.send(Event::Mask(mat_na.to_vec())).is_err()
                     || events.send(Event::Blobs(cac_cum)).is_err()
-                {
-                    return;
-                }
+                    || events.send(Event::Tracks(cac_vat.to_vec())).is_err())
+            {
+                return;
             }
 
             // Chụp tay luôn được thực hiện; tự chụp phải qua khoảng nghỉ.
@@ -176,7 +184,7 @@ mod tests {
             .map(|su_kien| match su_kien {
                 Event::Motion { moving, .. } => moving,
                 Event::Captured { .. } => panic!("không được chụp khi tự chụp đang tắt"),
-                Event::Mask(_) | Event::Blobs(_) => {
+                Event::Mask(_) | Event::Blobs(_) | Event::Tracks(_) => {
                     panic!("không được gửi mặt nạ hay cụm khi chưa bật")
                 }
             })
@@ -203,10 +211,12 @@ mod tests {
 
         let mut cac_mat_na = Vec::new();
         let mut cac_lan_tim_cum = Vec::new();
+        let mut cac_lan_theo_doi = Vec::new();
         for su_kien in nhan_su_kien.iter() {
             match su_kien {
                 Event::Mask(mat_na) => cac_mat_na.push(mat_na),
                 Event::Blobs(cac_cum) => cac_lan_tim_cum.push(cac_cum),
+                Event::Tracks(cac_vat) => cac_lan_theo_doi.push(cac_vat),
                 _ => {}
             }
         }
@@ -232,6 +242,18 @@ mod tests {
         let cum = &cac_lan_tim_cum[3][0];
         assert_eq!(cum.area as usize, so_o / 4);
         assert_eq!((cum.x1, cum.y1, cum.x2, cum.y2), (0.0, 0.0, 0.5, 0.5));
+
+        // Cụm đó thành vật số 1, nằm ở tâm của cụm.
+        assert_eq!(cac_lan_theo_doi.len(), 4);
+        assert!(
+            cac_lan_theo_doi[..3]
+                .iter()
+                .all(|cac_vat| cac_vat.is_empty())
+        );
+        assert_eq!(cac_lan_theo_doi[3].len(), 1);
+        let vat = &cac_lan_theo_doi[3][0];
+        assert_eq!((vat.id, vat.missed), (1, 0));
+        assert_eq!((vat.cx, vat.cy), (cum.cx, cum.cy));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::motion::{MASK_H, MASK_W};
 use crate::source::{self, ReaderHandle, SourceKind, SourceStatus};
 use crate::storage::{self, CaptureKind, LimitOutcome, Usage};
+use crate::track::Track;
 use eframe::egui;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -67,6 +68,8 @@ pub struct CamCountApp {
     lop_phu: Option<egui::TextureHandle>,
     /// Các cụm chuyển động của hình gần nhất, để vẽ khung.
     cac_cum: Vec<Blob>,
+    /// Các vật đang theo dõi, để ghi số định danh lên hình.
+    cac_vat: Vec<Track>,
     nhat_ky: VecDeque<String>,
     canh_bao: Option<String>,
 
@@ -117,6 +120,7 @@ impl CamCountApp {
             hien_vung_chuyen_dong: false,
             lop_phu: None,
             cac_cum: Vec::new(),
+            cac_vat: Vec::new(),
             nhat_ky: VecDeque::new(),
             canh_bao: None,
             dang_chuyen_dong: false,
@@ -215,6 +219,7 @@ impl CamCountApp {
         self.texture = None;
         self.lop_phu = None;
         self.cac_cum.clear();
+        self.cac_vat.clear();
         self.dang_chuyen_dong = false;
         self.ti_le = 0.0;
         self.hinh_moi_giay = 0.0;
@@ -302,6 +307,11 @@ impl CamCountApp {
                 }
                 Event::Captured { kind, result } => self.xu_ly_da_chup(kind, result),
                 Event::Mask(mat_na) => self.nhan_mat_na(ctx, &mat_na),
+                Event::Tracks(cac_vat) => {
+                    if self.hien_vung_chuyen_dong {
+                        self.cac_vat = cac_vat;
+                    }
+                }
                 Event::Blobs(cac_cum) => {
                     if self.hien_vung_chuyen_dong {
                         self.cac_cum = cac_cum;
@@ -379,6 +389,7 @@ impl CamCountApp {
                 self.ti_le = 0.0;
                 self.lop_phu = None;
                 self.cac_cum.clear();
+                self.cac_vat.clear();
                 if !da_bao {
                     self.ghi_nhat_ky(format!("Mất kết nối: {reason}. Đang tự thử lại…"));
                 }
@@ -587,6 +598,7 @@ impl CamCountApp {
                     if !self.hien_vung_chuyen_dong {
                         self.lop_phu = None;
                         self.cac_cum.clear();
+                        self.cac_vat.clear();
                     }
                 }
 
@@ -681,6 +693,21 @@ impl eframe::App for CamCountApp {
                     egui::Stroke::new(2.0_f32, MAU_KHUNG_CUM),
                     egui::StrokeKind::Inside,
                 );
+            }
+            // Chỉ ghi số cho vật vừa thấy ở hình mới nhất; vật tạm mất dấu thì không vẽ.
+            for vat in self.cac_vat.iter().filter(|vat| vat.missed == 0) {
+                let tam = khung.min + egui::vec2(vat.cx * khung.width(), vat.cy * khung.height());
+                ui.painter().circle_filled(tam, 4.0_f32, MAU_KHUNG_CUM);
+                // Chữ đen lệch 1 điểm làm bóng, để số vàng đọc được trên nền sáng.
+                for (lech, mau) in [(1.0_f32, egui::Color32::BLACK), (0.0_f32, MAU_KHUNG_CUM)] {
+                    ui.painter().text(
+                        tam + egui::vec2(8.0 + lech, lech),
+                        egui::Align2::LEFT_CENTER,
+                        format!("#{}", vat.id),
+                        egui::FontId::proportional(20.0),
+                        mau,
+                    );
+                }
             }
         });
     }
