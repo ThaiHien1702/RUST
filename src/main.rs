@@ -13,6 +13,9 @@ mod config;
 mod cooldown;
 mod eventlog;
 mod frame;
+// Bước B5 mới nối vạch đếm vào ứng dụng; tới đó thì bỏ dòng `allow` này.
+#[allow(dead_code)]
+mod line;
 mod motion;
 mod source;
 mod storage;
