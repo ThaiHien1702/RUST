@@ -19,6 +19,9 @@ pub struct Config {
     pub auto_capture: bool,
     /// Giới hạn dung lượng thư mục ảnh, tính bằng byte.
     pub max_capture_bytes: u64,
+    /// Vạch đếm `[ax, ay, bx, by]`, toạ độ 0–1. Không có = chưa vẽ vạch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<[f32; 4]>,
 }
 
 impl Default for Config {
@@ -30,6 +33,7 @@ impl Default for Config {
             capture_dir: "captures".to_owned(),
             auto_capture: true,
             max_capture_bytes: 5 * 1024 * 1024 * 1024,
+            line: None,
         }
     }
 }
@@ -89,6 +93,11 @@ impl Config {
     fn kep_gia_tri(&mut self) {
         self.sensitivity = self.sensitivity.clamp(0.005, 0.2);
         self.cooldown_secs = self.cooldown_secs.clamp(1, 600);
+        // Vạch có số không hợp lệ (NaN, vô cực) thì coi như chưa vẽ.
+        self.line = self
+            .line
+            .filter(|so| so.iter().all(|x| x.is_finite()))
+            .map(|so| so.map(|x| x.clamp(0.0, 1.0)));
     }
 }
 
@@ -126,6 +135,7 @@ mod tests {
             capture_dir: "D:/anh".to_owned(),
             auto_capture: false,
             max_capture_bytes: 1_000_000,
+            line: Some([0.5, 0.2, 0.5, 0.8]),
         };
 
         cau_hinh.save(&tep).unwrap();
@@ -175,6 +185,36 @@ mod tests {
         assert_eq!(cau_hinh.cooldown_secs, 10);
         assert_eq!(cau_hinh.source, Config::default().source);
         assert!(thong_bao.is_none());
+    }
+
+    #[test]
+    fn chua_ve_vach_thi_khong_ghi_dong_line() {
+        let thu_muc = tempfile::tempdir().unwrap();
+        let tep = thu_muc.path().join("config.toml");
+        Config::default().save(&tep).unwrap();
+
+        assert!(!std::fs::read_to_string(&tep).unwrap().contains("line"));
+        assert_eq!(Config::load(&tep), (Config::default(), None));
+    }
+
+    #[test]
+    fn vach_sai_trong_file_duoc_sua_hoac_bo() {
+        let thu_muc = tempfile::tempdir().unwrap();
+        let tep = thu_muc.path().join("config.toml");
+
+        std::fs::write(&tep, "line = [-0.5, 0.2, 1.5, 0.8]\n").unwrap();
+        assert_eq!(Config::load(&tep).0.line, Some([0.0, 0.2, 1.0, 0.8]));
+
+        std::fs::write(&tep, "line = [nan, 0.2, 0.5, inf]\n").unwrap();
+        let (cau_hinh, thong_bao) = Config::load(&tep);
+        assert_eq!(cau_hinh.line, None);
+        assert!(thong_bao.is_none());
+
+        // Sai số lượng số: cả file bị coi là hỏng, có thông báo.
+        std::fs::write(&tep, "line = [0.1, 0.2]\n").unwrap();
+        let (cau_hinh, thong_bao) = Config::load(&tep);
+        assert_eq!(cau_hinh, Config::default());
+        assert!(thong_bao.is_some());
     }
 
     #[test]

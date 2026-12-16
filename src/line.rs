@@ -13,6 +13,41 @@ pub struct Line {
 }
 
 impl Line {
+    /// Từ dạng lưu trong file cấu hình: `[ax, ay, bx, by]`.
+    pub fn from_array(so: [f32; 4]) -> Line {
+        Line {
+            a: (so[0], so[1]),
+            b: (so[2], so[3]),
+        }
+    }
+
+    pub fn to_array(self) -> [f32; 4] {
+        [self.a.0, self.a.1, self.b.0, self.b.1]
+    }
+
+    pub fn length(&self) -> f32 {
+        let (dx, dy) = (self.b.0 - self.a.0, self.b.1 - self.a.1);
+        (dx * dx + dy * dy).sqrt()
+    }
+
+    /// Vạch cùng chỗ nhưng đổi hai đầu, tức là đổi chiều "Vào".
+    pub fn reversed(self) -> Line {
+        Line {
+            a: self.b,
+            b: self.a,
+        }
+    }
+
+    /// Vectơ dài 1, vuông góc với vạch, chỉ về bên dương (chiều "Vào").
+    pub fn in_direction(&self) -> (f32, f32) {
+        let do_dai = self.length();
+        if do_dai == 0.0 {
+            return (0.0, 0.0);
+        }
+        let (dx, dy) = (self.b.0 - self.a.0, self.b.1 - self.a.1);
+        (dy / do_dai, -dx / do_dai)
+    }
+
     /// Khoảng cách có dấu từ `p` tới đường thẳng chứa vạch.
     /// Dương = bên tay trái của người đi trên hình từ `a` tới `b`.
     /// Ví dụ vạch dọc, `a` ở trên, `b` ở dưới: nửa phải màn hình là dương.
@@ -169,6 +204,40 @@ mod tests {
         assert_eq!(vach.signed_distance((0.5, 0.5)), 0.0);
         // Ngoài hai đầu vạch vẫn tính theo đường thẳng kéo dài.
         assert!((vach.signed_distance((0.6, 0.95)) - 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mang_so_va_vach_doi_qua_lai() {
+        let vach = Line::from_array([0.1, 0.2, 0.3, 0.4]);
+        assert_eq!((vach.a, vach.b), ((0.1, 0.2), (0.3, 0.4)));
+        assert_eq!(vach.to_array(), [0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(vach.reversed().to_array(), [0.3, 0.4, 0.1, 0.2]);
+    }
+
+    #[test]
+    fn huong_vao_chi_ve_ben_duong() {
+        let vach = vach_doc();
+        assert!((vach.length() - 0.6).abs() < 1e-6);
+        let (nx, ny) = vach.in_direction();
+        assert!((nx - 1.0).abs() < 1e-6 && ny.abs() < 1e-6);
+
+        // Đi từ giữa vạch theo hướng đó thì tới bên dương, với mọi kiểu vạch.
+        for so in [
+            [0.2, 0.5, 0.8, 0.5],
+            [0.1, 0.9, 0.7, 0.2],
+            [0.9, 0.1, 0.3, 0.6],
+        ] {
+            let vach = Line::from_array(so);
+            let (nx, ny) = vach.in_direction();
+            let giua = ((vach.a.0 + vach.b.0) / 2.0, (vach.a.1 + vach.b.1) / 2.0);
+            let d = vach.signed_distance((giua.0 + nx * 0.1, giua.1 + ny * 0.1));
+            assert!((d - 0.1).abs() < 1e-5);
+            assert!(
+                vach.reversed()
+                    .signed_distance((giua.0 + nx * 0.1, giua.1 + ny * 0.1))
+                    < 0.0
+            );
+        }
     }
 
     #[test]

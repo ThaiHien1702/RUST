@@ -2,6 +2,7 @@ use crate::analysis::{self, Command, Event};
 use crate::blob::Blob;
 use crate::capture::{DaChup, NoiLuu};
 use crate::config::Config;
+use crate::line::Line;
 use crate::motion::{MASK_H, MASK_W};
 use crate::source::{self, ReaderHandle, SourceKind, SourceStatus};
 use crate::storage::{self, CaptureKind, LimitOutcome, Usage};
@@ -21,6 +22,20 @@ const MAU_LOI: egui::Color32 = egui::Color32::from_rgb(200, 40, 40);
 /// Màu tô vùng chuyển động: đỏ, trong suốt một phần để vẫn nhìn thấy hình bên dưới.
 const MAU_VUNG_CHUYEN_DONG: [u8; 4] = [255, 0, 0, 110];
 const MAU_KHUNG_CUM: egui::Color32 = egui::Color32::from_rgb(255, 220, 0);
+const MAU_VACH: egui::Color32 = egui::Color32::from_rgb(0, 230, 120);
+/// Vạch ngắn hơn bấy nhiêu (toạ độ 0–1) thì coi là bấm nhầm.
+const VACH_NGAN_NHAT: f32 = 0.05;
+/// Độ dài mũi tên chỉ chiều "Vào", theo toạ độ 0–1.
+const DAI_MUI_TEN: f32 = 0.08;
+
+/// Người dùng đang ở bước nào của việc vẽ vạch.
+#[derive(Clone, Copy, PartialEq)]
+enum VeVach {
+    Khong,
+    ChoDiemDau,
+    /// Đã bấm điểm đầu (toạ độ 0–1), đang chờ điểm cuối.
+    ChoDiemCuoi((f32, f32)),
+}
 
 /// Liên lạc với các luồng nền, có từ lúc bấm "Kết nối". Hủy nó là ngắt nguồn hình.
 struct KetNoi {
@@ -70,6 +85,10 @@ pub struct CamCountApp {
     cac_cum: Vec<Blob>,
     /// Các vật đang theo dõi, để ghi số định danh lên hình.
     cac_vat: Vec<Track>,
+    ve_vach: VeVach,
+    /// Số vật đã qua vạch, theo báo cáo gần nhất của luồng phân tích.
+    so_vao: u64,
+    so_ra: u64,
     nhat_ky: VecDeque<String>,
     canh_bao: Option<String>,
 
@@ -121,6 +140,9 @@ impl CamCountApp {
             lop_phu: None,
             cac_cum: Vec::new(),
             cac_vat: Vec::new(),
+            ve_vach: VeVach::Khong,
+            so_vao: 0,
+            so_ra: 0,
             nhat_ky: VecDeque::new(),
             canh_bao: None,
             dang_chuyen_dong: false,
@@ -211,6 +233,12 @@ impl CamCountApp {
             self.cau_hinh.cooldown_secs,
         )));
         self.gui_lenh(Command::SetShowMask(self.hien_vung_chuyen_dong));
+        // Luồng phân tích mới bắt đầu từ 0: đưa vạch và số đang có xuống để đếm tiếp.
+        self.gui_lenh(Command::SetLine(self.vach()));
+        self.gui_lenh(Command::RestoreCount {
+            vao: self.so_vao,
+            ra: self.so_ra,
+        });
         self.ghi_nhat_ky(format!("Kết nối tới {}", nguon.mo_ta()));
     }
 
@@ -224,6 +252,19 @@ impl CamCountApp {
         self.ti_le = 0.0;
         self.hinh_moi_giay = 0.0;
         self.ghi_nhat_ky("Đã ngắt nguồn hình".to_owned());
+    }
+
+    fn vach(&self) -> Option<Line> {
+        self.cau_hinh.line.map(Line::from_array)
+    }
+
+    /// Đặt vạch mới (hoặc bỏ vạch). Số đếm về 0 vì số cũ thuộc về vạch cũ.
+    fn dat_vach(&mut self, vach: Option<Line>) {
+        self.cau_hinh.line = vach.map(Line::to_array);
+        self.so_vao = 0;
+        self.so_ra = 0;
+        self.gui_lenh(Command::SetLine(vach));
+        self.danh_dau_cau_hinh_doi();
     }
 
     fn dang_co_hinh(&self) -> bool {
@@ -307,6 +348,10 @@ impl CamCountApp {
                 }
                 Event::Captured { kind, result } => self.xu_ly_da_chup(kind, result),
                 Event::Mask(mat_na) => self.nhan_mat_na(ctx, &mat_na),
+                Event::Count { vao, ra } => {
+                    self.so_vao = vao;
+                    self.so_ra = ra;
+                }
                 Event::Tracks(cac_vat) => {
                     if self.hien_vung_chuyen_dong {
                         self.cac_vat = cac_vat;
@@ -617,6 +662,10 @@ impl CamCountApp {
                 }
 
                 ui.separator();
+                ui.heading("Qua vạch");
+                self.ve_khung_qua_vach(ui);
+
+                ui.separator();
                 ui.heading("Lưu trữ");
                 ui.label(format!("Ảnh hôm nay: {}", self.dung_luong.today));
                 ui.label(format!(
@@ -630,6 +679,169 @@ impl CamCountApp {
                     ui.colored_label(MAU_LOI, canh_bao);
                 }
             });
+    }
+
+    /// Các nút vẽ vạch và số đếm Vào / Ra / Tổng.
+    fn ve_khung_qua_vach(&mut self, ui: &mut egui::Ui) {
+        let vach = self.vach();
+
+        match self.ve_vach {
+            VeVach::Khong => {
+                ui.horizontal(|ui| {
+                    let co_hinh = self.texture.is_some();
+                    if ui
+                        .add_enabled(co_hinh, egui::Button::new("Vẽ vạch"))
+                        .on_disabled_hover_text("Cần có hình trực tiếp để vẽ vạch")
+                        .clicked()
+                    {
+                        self.ve_vach = VeVach::ChoDiemDau;
+                    }
+                    if let Some(vach) = vach {
+                        if ui
+                            .button("Đổi chiều")
+                            .on_hover_text("Đổi chiều \"Vào\". Số đếm về 0.")
+                            .clicked()
+                        {
+                            self.dat_vach(Some(vach.reversed()));
+                            self.ghi_nhat_ky("Đã đổi chiều vạch, số đếm về 0".to_owned());
+                        }
+                        if ui.button("Xoá").clicked() {
+                            self.dat_vach(None);
+                            self.ghi_nhat_ky("Đã xoá vạch đếm".to_owned());
+                        }
+                    }
+                });
+            }
+            VeVach::ChoDiemDau | VeVach::ChoDiemCuoi(_) => {
+                let huong_dan = if self.ve_vach == VeVach::ChoDiemDau {
+                    "Bấm điểm ĐẦU của vạch trên hình"
+                } else {
+                    "Bấm điểm CUỐI của vạch trên hình"
+                };
+                ui.label(huong_dan);
+                if ui.button("Huỷ (Esc)").clicked() {
+                    self.ve_vach = VeVach::Khong;
+                }
+            }
+        }
+
+        if vach.is_none() {
+            ui.label("Chưa vẽ vạch");
+            return;
+        }
+
+        ui.label(format!("Vào: {}", self.so_vao));
+        ui.label(format!("Ra: {}", self.so_ra));
+        ui.label(format!("Tổng: {}", self.so_vao + self.so_ra));
+        if !self.dang_co_hinh() {
+            // Số cộng dồn vẫn giữ, nhưng nói rõ là đang không đếm.
+            let ly_do = if self.ket_noi.is_some() {
+                "Tạm dừng — mất kết nối"
+            } else {
+                "Tạm dừng — chưa kết nối"
+            };
+            ui.colored_label(MAU_LOI, ly_do);
+        }
+        if ui.button("Đặt lại").clicked() {
+            self.so_vao = 0;
+            self.so_ra = 0;
+            self.gui_lenh(Command::ResetCount);
+            self.ghi_nhat_ky("Đã đặt lại số đếm".to_owned());
+        }
+    }
+
+    /// Hình trực tiếp cùng các lớp vẽ đè lên nó, và việc bấm chuột để vẽ vạch.
+    fn ve_hinh(&mut self, ui: &mut egui::Ui) {
+        // Tay cầm texture chỉ là một con trỏ đếm tham chiếu nên chép rất rẻ;
+        // chép ra để phần dưới còn được sửa `self`.
+        let Some(texture) = self.texture.clone() else {
+            ui.centered_and_justified(|ui| {
+                ui.label("Chọn nguồn rồi bấm \"Kết nối\" để xem hình");
+            });
+            return;
+        };
+
+        // Tự tính khung vẽ để lớp phủ nằm trùng khít lên hình.
+        let khung = khung_vua_khit(texture.size_vec2(), ui.available_rect_before_wrap());
+        let phan_hoi = ui.allocate_rect(khung, egui::Sense::click());
+        egui::Image::new(&texture).paint_at(ui, khung);
+        if let Some(lop_phu) = &self.lop_phu {
+            egui::Image::new(lop_phu).paint_at(ui, khung);
+        }
+        for cum in &self.cac_cum {
+            ui.painter().rect_stroke(
+                khung_cua_cum(cum, khung),
+                0.0,
+                egui::Stroke::new(2.0_f32, MAU_KHUNG_CUM),
+                egui::StrokeKind::Inside,
+            );
+        }
+        // Chỉ ghi số cho vật vừa thấy ở hình mới nhất; vật tạm mất dấu thì không vẽ.
+        for vat in self.cac_vat.iter().filter(|vat| vat.missed == 0) {
+            let tam = diem_man_hinh((vat.cx, vat.cy), khung);
+            ui.painter().circle_filled(tam, 4.0_f32, MAU_KHUNG_CUM);
+            ve_chu_co_bong(
+                ui,
+                tam + egui::vec2(8.0, 0.0),
+                format!("#{}", vat.id),
+                MAU_KHUNG_CUM,
+            );
+        }
+
+        if let Some(vach) = self.vach() {
+            ve_vach_dem(ui, vach, khung);
+        }
+        self.xu_ly_ve_vach(ui, &phan_hoi, khung);
+    }
+
+    /// Khi đang vẽ vạch: nhận hai lần bấm chuột trên hình, vẽ đường xem trước.
+    fn xu_ly_ve_vach(&mut self, ui: &mut egui::Ui, phan_hoi: &egui::Response, khung: egui::Rect) {
+        if self.ve_vach == VeVach::Khong {
+            return;
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.ve_vach = VeVach::Khong;
+            return;
+        }
+        if phan_hoi.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+
+        // Đã có điểm đầu: kéo một đường xem trước tới chỗ con trỏ.
+        if let VeVach::ChoDiemCuoi(dau) = self.ve_vach {
+            let dau = diem_man_hinh(dau, khung);
+            ui.painter().circle_filled(dau, 5.0_f32, MAU_VACH);
+            if let Some(con_tro) = phan_hoi.hover_pos() {
+                ui.painter()
+                    .line_segment([dau, con_tro], egui::Stroke::new(2.0_f32, MAU_VACH));
+            }
+        }
+
+        if !phan_hoi.clicked() {
+            return;
+        }
+        let Some(diem) = phan_hoi
+            .interact_pointer_pos()
+            .and_then(|vi_tri| diem_chuan_hoa(vi_tri, khung))
+        else {
+            return;
+        };
+
+        match self.ve_vach {
+            VeVach::Khong => {}
+            VeVach::ChoDiemDau => self.ve_vach = VeVach::ChoDiemCuoi(diem),
+            VeVach::ChoDiemCuoi(dau) => {
+                let vach = Line { a: dau, b: diem };
+                if vach.length() < VACH_NGAN_NHAT {
+                    self.ve_vach = VeVach::ChoDiemDau;
+                    self.ghi_nhat_ky("Vạch quá ngắn, hãy bấm lại hai điểm xa nhau hơn".to_owned());
+                } else {
+                    self.ve_vach = VeVach::Khong;
+                    self.dat_vach(Some(vach));
+                    self.ghi_nhat_ky("Đã vẽ vạch đếm, số đếm về 0".to_owned());
+                }
+            }
+        }
     }
 
     fn ve_thanh_duoi(&mut self, ctx: &egui::Context) {
@@ -672,44 +884,7 @@ impl eframe::App for CamCountApp {
         self.ve_cai_dat(ctx);
         self.ve_thanh_duoi(ctx);
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let Some(texture) = &self.texture else {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Chọn nguồn rồi bấm \"Kết nối\" để xem hình");
-                });
-                return;
-            };
-
-            // Tự tính khung vẽ để lớp phủ nằm trùng khít lên hình.
-            let khung = khung_vua_khit(texture.size_vec2(), ui.available_rect_before_wrap());
-            egui::Image::new(texture).paint_at(ui, khung);
-            if let Some(lop_phu) = &self.lop_phu {
-                egui::Image::new(lop_phu).paint_at(ui, khung);
-            }
-            for cum in &self.cac_cum {
-                ui.painter().rect_stroke(
-                    khung_cua_cum(cum, khung),
-                    0.0,
-                    egui::Stroke::new(2.0_f32, MAU_KHUNG_CUM),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            // Chỉ ghi số cho vật vừa thấy ở hình mới nhất; vật tạm mất dấu thì không vẽ.
-            for vat in self.cac_vat.iter().filter(|vat| vat.missed == 0) {
-                let tam = khung.min + egui::vec2(vat.cx * khung.width(), vat.cy * khung.height());
-                ui.painter().circle_filled(tam, 4.0_f32, MAU_KHUNG_CUM);
-                // Chữ đen lệch 1 điểm làm bóng, để số vàng đọc được trên nền sáng.
-                for (lech, mau) in [(1.0_f32, egui::Color32::BLACK), (0.0_f32, MAU_KHUNG_CUM)] {
-                    ui.painter().text(
-                        tam + egui::vec2(8.0 + lech, lech),
-                        egui::Align2::LEFT_CENTER,
-                        format!("#{}", vat.id),
-                        egui::FontId::proportional(20.0),
-                        mau,
-                    );
-                }
-            }
-        });
+        egui::CentralPanel::default().show(ctx, |ui| self.ve_hinh(ui));
     }
 
     /// Ghi cài đặt còn dang dở khi đóng cửa sổ.
@@ -729,10 +904,63 @@ fn khung_vua_khit(co_hinh: egui::Vec2, vung: egui::Rect) -> egui::Rect {
     egui::Rect::from_center_size(vung.center(), co_hinh * ti_le)
 }
 
+/// Đổi một điểm toạ độ 0–1 sang toạ độ màn hình trong `khung` của hình.
+fn diem_man_hinh(diem: (f32, f32), khung: egui::Rect) -> egui::Pos2 {
+    khung.min + egui::vec2(diem.0 * khung.width(), diem.1 * khung.height())
+}
+
+/// Ngược lại: vị trí trên màn hình sang toạ độ 0–1. `None` nếu nằm ngoài hình.
+fn diem_chuan_hoa(vi_tri: egui::Pos2, khung: egui::Rect) -> Option<(f32, f32)> {
+    if khung.width() <= 0.0 || khung.height() <= 0.0 || !khung.contains(vi_tri) {
+        return None;
+    }
+    Some((
+        (vi_tri.x - khung.min.x) / khung.width(),
+        (vi_tri.y - khung.min.y) / khung.height(),
+    ))
+}
+
 /// Đổi khung bao của cụm (toạ độ 0–1) sang toạ độ màn hình trong `khung` của hình.
 fn khung_cua_cum(cum: &Blob, khung: egui::Rect) -> egui::Rect {
-    let diem = |x: f32, y: f32| khung.min + egui::vec2(x * khung.width(), y * khung.height());
-    egui::Rect::from_min_max(diem(cum.x1, cum.y1), diem(cum.x2, cum.y2))
+    egui::Rect::from_min_max(
+        diem_man_hinh((cum.x1, cum.y1), khung),
+        diem_man_hinh((cum.x2, cum.y2), khung),
+    )
+}
+
+/// Chữ màu kèm bóng đen lệch 1 điểm, để đọc được trên cả nền sáng lẫn nền tối.
+fn ve_chu_co_bong(ui: &egui::Ui, vi_tri: egui::Pos2, chu: String, mau: egui::Color32) {
+    for (lech, mau) in [(1.0_f32, egui::Color32::BLACK), (0.0_f32, mau)] {
+        ui.painter().text(
+            vi_tri + egui::vec2(lech, lech),
+            egui::Align2::LEFT_CENTER,
+            &chu,
+            egui::FontId::proportional(20.0),
+            mau,
+        );
+    }
+}
+
+/// Vẽ vạch đếm, hai đầu mút, và mũi tên chỉ chiều "Vào" ở giữa vạch.
+fn ve_vach_dem(ui: &egui::Ui, vach: Line, khung: egui::Rect) {
+    let (a, b) = (diem_man_hinh(vach.a, khung), diem_man_hinh(vach.b, khung));
+    ui.painter()
+        .line_segment([a, b], egui::Stroke::new(3.0_f32, MAU_VACH));
+    ui.painter().circle_filled(a, 5.0_f32, MAU_VACH);
+    ui.painter().circle_filled(b, 5.0_f32, MAU_VACH);
+
+    let (goc, ngon) = mui_ten_vao(vach);
+    let (goc, ngon) = (diem_man_hinh(goc, khung), diem_man_hinh(ngon, khung));
+    ui.painter()
+        .arrow(goc, ngon - goc, egui::Stroke::new(3.0_f32, MAU_VACH));
+    ve_chu_co_bong(ui, ngon + egui::vec2(6.0, 0.0), "Vào".to_owned(), MAU_VACH);
+}
+
+/// Gốc và ngọn (toạ độ 0–1) của mũi tên chỉ chiều "Vào": từ giữa vạch sang bên dương.
+fn mui_ten_vao(vach: Line) -> ((f32, f32), (f32, f32)) {
+    let giua = ((vach.a.0 + vach.b.0) / 2.0, (vach.a.1 + vach.b.1) / 2.0);
+    let (nx, ny) = vach.in_direction();
+    (giua, (giua.0 + nx * DAI_MUI_TEN, giua.1 + ny * DAI_MUI_TEN))
 }
 
 /// Ảnh `MASK_W × MASK_H`: ô `true` tô màu vùng chuyển động, ô `false` trong suốt.
@@ -800,6 +1028,42 @@ mod tests {
         let o = khung_cua_cum(&cum, khung);
         assert_eq!(o.min, egui::pos2(200.0, 200.0));
         assert_eq!(o.max, egui::pos2(400.0, 350.0));
+    }
+
+    #[test]
+    fn doi_toa_do_man_hinh_va_chuan_hoa() {
+        let khung = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(400.0, 300.0));
+
+        assert_eq!(diem_man_hinh((0.25, 0.5), khung), egui::pos2(200.0, 200.0));
+        assert_eq!(
+            diem_chuan_hoa(egui::pos2(200.0, 200.0), khung),
+            Some((0.25, 0.5))
+        );
+        // Góc của hình vẫn tính là trong hình.
+        assert_eq!(diem_chuan_hoa(khung.min, khung), Some((0.0, 0.0)));
+        assert_eq!(diem_chuan_hoa(khung.max, khung), Some((1.0, 1.0)));
+
+        // Bấm ra ngoài hình (phần chừa trống quanh hình) thì không tính.
+        assert_eq!(diem_chuan_hoa(egui::pos2(99.0, 200.0), khung), None);
+        assert_eq!(diem_chuan_hoa(egui::pos2(200.0, 351.0), khung), None);
+        // Khung chưa có kích thước thì không chia cho 0.
+        let rong = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(0.0, 0.0));
+        assert_eq!(diem_chuan_hoa(egui::pos2(0.0, 0.0), rong), None);
+    }
+
+    #[test]
+    fn mui_ten_chi_ve_ben_vao() {
+        let vach = Line {
+            a: (0.5, 0.2),
+            b: (0.5, 0.8),
+        };
+        let (goc, ngon) = mui_ten_vao(vach);
+        assert_eq!(goc, (0.5, 0.5));
+        // Ngọn mũi tên nằm bên dương, là bên mà vật đi tới thì được tính "Vào".
+        assert!((vach.signed_distance(ngon) - DAI_MUI_TEN).abs() < 1e-6);
+        // Đổi chiều vạch thì mũi tên quay sang bên kia.
+        let (_, ngon_nguoc) = mui_ten_vao(vach.reversed());
+        assert!(vach.signed_distance(ngon_nguoc) < 0.0);
     }
 
     #[test]

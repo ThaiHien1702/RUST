@@ -2,6 +2,7 @@ use crate::blob::{self, Blob};
 use crate::capture::{self, DaChup, NoiLuu};
 use crate::cooldown::Cooldown;
 use crate::frame::Frame;
+use crate::line::{self, Line, LineCounter};
 use crate::motion::{MASK_H, MASK_W, MotionDetector};
 use crate::storage::{CaptureKind, LimitOutcome};
 use crate::track::{self, Track, Tracker};
@@ -19,6 +20,15 @@ pub enum Command {
     CaptureNow,
     /// Bật/tắt việc gửi mặt nạ chuyển động và các cụm về giao diện.
     SetShowMask(bool),
+    /// Đặt vạch đếm mới (hoặc bỏ vạch). Số đếm về 0.
+    SetLine(Option<Line>),
+    /// Đưa số đếm về 0, giữ nguyên vạch.
+    ResetCount,
+    /// Đếm tiếp từ các số có sẵn (dùng khi kết nối lại).
+    RestoreCount {
+        vao: u64,
+        ra: u64,
+    },
 }
 
 /// Kết quả luồng phân tích gửi về giao diện.
@@ -37,6 +47,11 @@ pub enum Event {
     Blobs(Vec<Blob>),
     /// Các vật đang được theo dõi, kèm số định danh.
     Tracks(Vec<Track>),
+    /// Số vật đã qua vạch theo từng chiều, gửi mỗi khi có thay đổi.
+    Count {
+        vao: u64,
+        ra: u64,
+    },
 }
 
 /// Tạo luồng phân tích: nhận hình, phát hiện chuyển động, chụp và lưu ảnh.
@@ -53,11 +68,13 @@ pub fn spawn(
         let mut tu_chup = false;
         let mut gui_mat_na = false;
         let mut may_theo_doi = Tracker::new(track::KHOANG_CACH_LON_NHAT, track::SO_HINH_MAT_DAU);
+        let mut bo_dem: Option<LineCounter> = None;
 
         // Vòng lặp kết thúc khi luồng đọc hình dừng (đầu gửi bị hủy).
         while let Ok(hinh) = frames.recv() {
             // Nhận hết các lệnh đang chờ trước khi xử lý hình.
             let mut chup_tay = false;
+            let mut so_dem_doi = false;
             while let Ok(lenh) = commands.try_recv() {
                 match lenh {
                     Command::SetSensitivity(gia_tri) => may_do.set_sensitivity(gia_tri),
@@ -65,6 +82,23 @@ pub fn spawn(
                     Command::SetCooldown(khoang) => nghi.set_period(khoang),
                     Command::CaptureNow => chup_tay = true,
                     Command::SetShowMask(bat) => gui_mat_na = bat,
+                    Command::SetLine(vach) => {
+                        bo_dem = vach.map(|vach| LineCounter::new(vach, line::LE_MAC_DINH));
+                        so_dem_doi = true;
+                    }
+                    Command::ResetCount => {
+                        if let Some(bo_dem) = &mut bo_dem {
+                            bo_dem.reset();
+                        }
+                        so_dem_doi = true;
+                    }
+                    Command::RestoreCount { vao, ra } => {
+                        if let Some(bo_dem) = &mut bo_dem {
+                            bo_dem.in_count = vao;
+                            bo_dem.out_count = ra;
+                        }
+                        so_dem_doi = true;
+                    }
                 }
             }
 
@@ -82,6 +116,20 @@ pub fn spawn(
             let cac_cum = blob::find_blobs(mat_na, MASK_W, MASK_H, blob::DIEN_TICH_NHO_NHAT);
             let cac_tam: Vec<(f32, f32)> = cac_cum.iter().map(|cum| (cum.cx, cum.cy)).collect();
             let cac_vat = may_theo_doi.update(&cac_tam);
+
+            if let Some(bo_dem) = &mut bo_dem
+                && !bo_dem.update(cac_vat).is_empty()
+            {
+                so_dem_doi = true;
+            }
+            if so_dem_doi {
+                let (vao, ra) = bo_dem
+                    .as_ref()
+                    .map_or((0, 0), |bo_dem| (bo_dem.in_count, bo_dem.out_count));
+                if events.send(Event::Count { vao, ra }).is_err() {
+                    return;
+                }
+            }
 
             if gui_mat_na
                 && (events.send(Event::Mask(mat_na.to_vec())).is_err()
@@ -187,6 +235,7 @@ mod tests {
                 Event::Mask(_) | Event::Blobs(_) | Event::Tracks(_) => {
                     panic!("không được gửi mặt nạ hay cụm khi chưa bật")
                 }
+                Event::Count { .. } => panic!("không được báo số đếm khi chưa ai đặt vạch"),
             })
             .collect();
 
@@ -254,6 +303,107 @@ mod tests {
         let vat = &cac_lan_theo_doi[3][0];
         assert_eq!((vat.id, vat.missed), (1, 0));
         assert_eq!((vat.cx, vat.cy), (cum.cx, cum.cy));
+    }
+
+    /// Hình xám có một khối trắng 80×80 nằm giữa chiều cao, mép trái tại `x_trai`.
+    fn hinh_co_khoi_tai(x_trai: u32) -> Arc<Frame> {
+        let (rong, cao) = (640u32, 360u32);
+        let mut rgb = vec![128u8; (rong * cao * 3) as usize];
+        for y in 140..220 {
+            for x in x_trai..x_trai + 80 {
+                let i = ((y * rong + x) * 3) as usize;
+                rgb[i..i + 3].fill(255);
+            }
+        }
+        Arc::new(Frame::from_raw(rong, cao, rgb).unwrap())
+    }
+
+    /// Các số đếm được báo về, theo thứ tự.
+    fn cac_so_dem(nhan_su_kien: &Receiver<Event>) -> Vec<(u64, u64)> {
+        nhan_su_kien
+            .iter()
+            .filter_map(|su_kien| match su_kien {
+                Event::Count { vao, ra } => Some((vao, ra)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn vach_doc_giua_hinh() -> Line {
+        Line {
+            a: (0.5, 0.1),
+            b: (0.5, 0.9),
+        }
+    }
+
+    #[test]
+    fn dem_khoi_di_qua_vach() {
+        let tam = tempfile::tempdir().unwrap();
+        let (gui_hinh, gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
+        gui_lenh
+            .send(Command::SetLine(Some(vach_doc_giua_hinh())))
+            .unwrap();
+
+        // Hình nền, rồi khối trượt từ trái sang phải (mỗi hình 32 điểm = 5% chiều rộng),
+        // rồi trượt ngược về.
+        gui_hinh.send(hinh(false)).unwrap();
+        let sang_phai: Vec<u32> = (0..=16).map(|buoc| 24 + buoc * 32).collect();
+        for &x in sang_phai.iter().chain(sang_phai.iter().rev()) {
+            gui_hinh.send(hinh_co_khoi_tai(x)).unwrap();
+        }
+        drop(gui_hinh);
+
+        // Báo 0–0 khi nhận vạch, 1–0 khi khối qua vạch, 1–1 khi nó quay về.
+        assert_eq!(cac_so_dem(&nhan_su_kien), [(0, 0), (1, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn khong_co_vach_thi_khong_dem() {
+        let tam = tempfile::tempdir().unwrap();
+        let (gui_hinh, _gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
+
+        gui_hinh.send(hinh(false)).unwrap();
+        for buoc in 0..=16 {
+            gui_hinh.send(hinh_co_khoi_tai(24 + buoc * 32)).unwrap();
+        }
+        drop(gui_hinh);
+
+        assert!(cac_so_dem(&nhan_su_kien).is_empty());
+    }
+
+    #[test]
+    fn dat_lai_va_dem_tiep_tu_so_cu() {
+        let tam = tempfile::tempdir().unwrap();
+        let (gui_hinh, gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
+
+        // Kết nối lại: đặt vạch rồi nạp số cũ, chỉ báo về một lần với số đã nạp.
+        gui_lenh
+            .send(Command::SetLine(Some(vach_doc_giua_hinh())))
+            .unwrap();
+        gui_lenh
+            .send(Command::RestoreCount { vao: 7, ra: 3 })
+            .unwrap();
+        gui_hinh.send(hinh(false)).unwrap();
+        for buoc in 0..=16 {
+            gui_hinh.send(hinh_co_khoi_tai(24 + buoc * 32)).unwrap();
+        }
+        // Chờ luồng phân tích xử lý xong các hình trên rồi mới gửi lệnh đặt lại.
+        let mut da_thay = Vec::new();
+        while da_thay.last() != Some(&(8, 3)) {
+            if let Event::Count { vao, ra } = nhan_su_kien.recv().unwrap() {
+                da_thay.push((vao, ra));
+            }
+        }
+        assert_eq!(da_thay, [(7, 3), (8, 3)]);
+
+        gui_lenh.send(Command::ResetCount).unwrap();
+        gui_hinh.send(hinh(false)).unwrap();
+        gui_lenh.send(Command::SetLine(None)).unwrap();
+        gui_hinh.send(hinh(false)).unwrap();
+        drop(gui_hinh);
+
+        // Đặt lại → 0–0; bỏ vạch → cũng báo 0–0.
+        assert_eq!(cac_so_dem(&nhan_su_kien), [(0, 0), (0, 0)]);
     }
 
     #[test]
