@@ -22,6 +22,8 @@ pub struct Config {
     /// Vạch đếm `[ax, ay, bx, by]`, toạ độ 0–1. Không có = chưa vẽ vạch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<[f32; 4]>,
+    /// Có chụp ảnh mỗi khi có vật qua vạch không.
+    pub capture_on_cross: bool,
 }
 
 impl Default for Config {
@@ -34,6 +36,7 @@ impl Default for Config {
             auto_capture: true,
             max_capture_bytes: 5 * 1024 * 1024 * 1024,
             line: None,
+            capture_on_cross: false,
         }
     }
 }
@@ -136,6 +139,7 @@ mod tests {
             auto_capture: false,
             max_capture_bytes: 1_000_000,
             line: Some([0.5, 0.2, 0.5, 0.8]),
+            capture_on_cross: true,
         };
 
         cau_hinh.save(&tep).unwrap();

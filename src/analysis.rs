@@ -1,8 +1,9 @@
 use crate::blob::{self, Blob};
 use crate::capture::{self, DaChup, NoiLuu};
 use crate::cooldown::Cooldown;
+use crate::eventlog;
 use crate::frame::Frame;
-use crate::line::{self, Line, LineCounter};
+use crate::line::{self, Direction, Line, LineCounter};
 use crate::motion::{MASK_H, MASK_W, MotionDetector};
 use crate::storage::{CaptureKind, LimitOutcome};
 use crate::track::{self, Track, Tracker};
@@ -29,6 +30,8 @@ pub enum Command {
         vao: u64,
         ra: u64,
     },
+    /// Bật/tắt chụp ảnh khi có vật qua vạch.
+    SetCaptureOnCross(bool),
 }
 
 /// Kết quả luồng phân tích gửi về giao diện.
@@ -52,6 +55,8 @@ pub enum Event {
         vao: u64,
         ra: u64,
     },
+    /// Không ghi được một lần qua vạch vào file CSV (số đếm vẫn đúng).
+    CrossingLogFailed(String),
 }
 
 /// Tạo luồng phân tích: nhận hình, phát hiện chuyển động, chụp và lưu ảnh.
@@ -69,6 +74,7 @@ pub fn spawn(
         let mut gui_mat_na = false;
         let mut may_theo_doi = Tracker::new(track::KHOANG_CACH_LON_NHAT, track::SO_HINH_MAT_DAU);
         let mut bo_dem: Option<LineCounter> = None;
+        let mut chup_khi_qua_vach = false;
 
         // Vòng lặp kết thúc khi luồng đọc hình dừng (đầu gửi bị hủy).
         while let Ok(hinh) = frames.recv() {
@@ -82,6 +88,7 @@ pub fn spawn(
                     Command::SetCooldown(khoang) => nghi.set_period(khoang),
                     Command::CaptureNow => chup_tay = true,
                     Command::SetShowMask(bat) => gui_mat_na = bat,
+                    Command::SetCaptureOnCross(bat) => chup_khi_qua_vach = bat,
                     Command::SetLine(vach) => {
                         bo_dem = vach.map(|vach| LineCounter::new(vach, line::LE_MAC_DINH));
                         so_dem_doi = true;
@@ -117,10 +124,40 @@ pub fn spawn(
             let cac_tam: Vec<(f32, f32)> = cac_cum.iter().map(|cum| (cum.cx, cum.cy)).collect();
             let cac_vat = may_theo_doi.update(&cac_tam);
 
-            if let Some(bo_dem) = &mut bo_dem
-                && !bo_dem.update(cac_vat).is_empty()
-            {
-                so_dem_doi = true;
+            let mut co_vat_qua_vach = false;
+            if let Some(bo_dem) = &mut bo_dem {
+                // Nhớ tổng trước khi cập nhật, để ghi tổng đúng cho từng lần qua vạch.
+                let (mut vao, mut ra) = (bo_dem.in_count, bo_dem.out_count);
+                for (_, chieu) in bo_dem.update(cac_vat) {
+                    let ten_chieu = match chieu {
+                        Direction::In => {
+                            vao += 1;
+                            "vao"
+                        }
+                        Direction::Out => {
+                            ra += 1;
+                            "ra"
+                        }
+                    };
+                    co_vat_qua_vach = true;
+                    so_dem_doi = true;
+
+                    let bay_gio = chrono::Local::now().naive_local();
+                    let ket_qua = eventlog::append_crossing(
+                        &noi_luu.tep_qua_vach,
+                        bay_gio,
+                        ten_chieu,
+                        vao,
+                        ra,
+                    );
+                    if let Err(loi) = ket_qua
+                        && events
+                            .send(Event::CrossingLogFailed(loi.to_string()))
+                            .is_err()
+                    {
+                        return;
+                    }
+                }
             }
             if so_dem_doi {
                 let (vao, ra) = bo_dem
@@ -144,6 +181,10 @@ pub fn spawn(
             if chup_tay {
                 can_chup.push(CaptureKind::Manual);
             }
+            // Qua vạch và chuyển động dùng chung khoảng nghỉ; qua vạch được xét trước.
+            if co_vat_qua_vach && chup_khi_qua_vach && nghi.ready(Instant::now()) {
+                can_chup.push(CaptureKind::Cross);
+            }
             if moving && tu_chup && nghi.ready(Instant::now()) {
                 can_chup.push(CaptureKind::Motion);
             }
@@ -158,6 +199,7 @@ pub fn spawn(
                 };
                 if phai_dung {
                     tu_chup = false;
+                    chup_khi_qua_vach = false;
                 }
 
                 if events.send(Event::Captured { kind, result }).is_err() {
@@ -201,6 +243,7 @@ mod tests {
         let noi_luu = NoiLuu {
             thu_muc_anh: tam.join("captures"),
             tep_su_kien: tam.join("events.csv"),
+            tep_qua_vach: tam.join("crossings.csv"),
             gioi_han_byte,
         };
         spawn(
@@ -235,7 +278,9 @@ mod tests {
                 Event::Mask(_) | Event::Blobs(_) | Event::Tracks(_) => {
                     panic!("không được gửi mặt nạ hay cụm khi chưa bật")
                 }
-                Event::Count { .. } => panic!("không được báo số đếm khi chưa ai đặt vạch"),
+                Event::Count { .. } | Event::CrossingLogFailed(_) => {
+                    panic!("không được báo số đếm khi chưa ai đặt vạch")
+                }
             })
             .collect();
 
@@ -355,6 +400,102 @@ mod tests {
 
         // Báo 0–0 khi nhận vạch, 1–0 khi khối qua vạch, 1–1 khi nó quay về.
         assert_eq!(cac_so_dem(&nhan_su_kien), [(0, 0), (1, 0), (1, 1)]);
+
+        // File CSV có đúng hai lần qua vạch đó, kèm tổng tại từng thời điểm.
+        let noi_dung = std::fs::read_to_string(tam.path().join("crossings.csv")).unwrap();
+        let cac_dong: Vec<&str> = noi_dung.lines().collect();
+        assert_eq!(cac_dong.len(), 3);
+        assert_eq!(cac_dong[0], "thoi_gian,chieu,tong_vao,tong_ra");
+        assert!(cac_dong[1].ends_with(",vao,1,0"));
+        assert!(cac_dong[2].ends_with(",ra,1,1"));
+        // Chưa bật chụp khi qua vạch nên không có ảnh nào.
+        assert!(!tam.path().join("captures").exists());
+    }
+
+    /// Cho khối trượt qua vạch rồi trượt về; trả về loại của các lần chụp thành công.
+    fn chup_khi_khoi_qua_lai(lenh_them: Vec<Command>) -> Vec<CaptureKind> {
+        let tam = tempfile::tempdir().unwrap();
+        let (gui_hinh, gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
+        gui_lenh
+            .send(Command::SetLine(Some(vach_doc_giua_hinh())))
+            .unwrap();
+        for lenh in lenh_them {
+            gui_lenh.send(lenh).unwrap();
+        }
+
+        gui_hinh.send(hinh(false)).unwrap();
+        let sang_phai: Vec<u32> = (0..=16).map(|buoc| 24 + buoc * 32).collect();
+        for &x in sang_phai.iter().chain(sang_phai.iter().rev()) {
+            gui_hinh.send(hinh_co_khoi_tai(x)).unwrap();
+        }
+        drop(gui_hinh);
+
+        nhan_su_kien
+            .iter()
+            .filter_map(|su_kien| match su_kien {
+                Event::Captured {
+                    kind,
+                    result: Ok(_),
+                } => Some(kind),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chup_moi_lan_qua_vach() {
+        let da_chup = chup_khi_khoi_qua_lai(vec![
+            Command::SetCaptureOnCross(true),
+            Command::SetCooldown(Duration::ZERO),
+        ]);
+        assert_eq!(da_chup, [CaptureKind::Cross, CaptureKind::Cross]);
+    }
+
+    #[test]
+    fn chup_qua_vach_cung_phai_nghi() {
+        // Khoảng nghỉ mặc định 5 giây: hai lần qua vạch sát nhau chỉ chụp lần đầu.
+        let da_chup = chup_khi_khoi_qua_lai(vec![Command::SetCaptureOnCross(true)]);
+        assert_eq!(da_chup, [CaptureKind::Cross]);
+    }
+
+    #[test]
+    fn qua_vach_va_chuyen_dong_chung_khoang_nghi() {
+        // Bật cả hai kiểu tự chụp: trong một khoảng nghỉ vẫn chỉ có một ảnh.
+        let da_chup = chup_khi_khoi_qua_lai(vec![
+            Command::SetCaptureOnCross(true),
+            Command::SetAutoCapture(true),
+            Command::SetSensitivity(0.01),
+        ]);
+        assert_eq!(da_chup.len(), 1);
+    }
+
+    #[test]
+    fn khong_ghi_duoc_csv_thi_bao_loi_ma_van_dem() {
+        let tam = tempfile::tempdir().unwrap();
+        // Đặt một thư mục trùng tên file CSV để việc ghi thất bại.
+        std::fs::create_dir(tam.path().join("crossings.csv")).unwrap();
+        let (gui_hinh, gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
+        gui_lenh
+            .send(Command::SetLine(Some(vach_doc_giua_hinh())))
+            .unwrap();
+
+        gui_hinh.send(hinh(false)).unwrap();
+        for buoc in 0..=16 {
+            gui_hinh.send(hinh_co_khoi_tai(24 + buoc * 32)).unwrap();
+        }
+        drop(gui_hinh);
+
+        let cac_su_kien: Vec<Event> = nhan_su_kien.iter().collect();
+        let so_loi = cac_su_kien
+            .iter()
+            .filter(|su_kien| matches!(su_kien, Event::CrossingLogFailed(_)))
+            .count();
+        assert_eq!(so_loi, 1);
+        assert!(
+            cac_su_kien
+                .iter()
+                .any(|su_kien| matches!(su_kien, Event::Count { vao: 1, ra: 0 }))
+        );
     }
 
     #[test]

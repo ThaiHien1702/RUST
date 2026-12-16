@@ -8,6 +8,8 @@ use std::time::{Duration, SystemTime};
 pub enum CaptureKind {
     Motion,
     Manual,
+    /// Chụp vì có vật vừa đi qua vạch đếm.
+    Cross,
 }
 
 impl CaptureKind {
@@ -16,6 +18,7 @@ impl CaptureKind {
         match self {
             CaptureKind::Motion => "motion",
             CaptureKind::Manual => "manual",
+            CaptureKind::Cross => "cross",
         }
     }
 }
@@ -170,6 +173,18 @@ mod tests {
             .unwrap()
             .and_hms_milli_opt(gio, phut, giay, ms)
             .unwrap()
+    }
+
+    #[test]
+    fn ten_file_cross() {
+        let luc = NaiveDate::from_ymd_opt(2026, 12, 15)
+            .unwrap()
+            .and_hms_milli_opt(14, 3, 5, 412)
+            .unwrap();
+        assert_eq!(
+            capture_path(Path::new("captures"), luc, CaptureKind::Cross),
+            PathBuf::from("captures/2026-12-15/140305_412_cross.jpg")
+        );
     }
 
     #[test]

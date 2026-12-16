@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 pub const TEP_CAU_HINH: &str = "config.toml";
 const TEP_SU_KIEN: &str = "events.csv";
+const TEP_QUA_VACH: &str = "crossings.csv";
 const SO_DONG_NHAT_KY: usize = 50;
 /// Chờ bấy lâu sau lần đổi cài đặt cuối rồi mới ghi file, để kéo thanh trượt không ghi liên tục.
 const CHO_TRUOC_KHI_LUU: Duration = Duration::from_millis(500);
@@ -163,6 +164,7 @@ impl CamCountApp {
         NoiLuu {
             thu_muc_anh: PathBuf::from(&self.cau_hinh.capture_dir),
             tep_su_kien: PathBuf::from(TEP_SU_KIEN),
+            tep_qua_vach: PathBuf::from(TEP_QUA_VACH),
             gioi_han_byte: self.cau_hinh.max_capture_bytes,
         }
     }
@@ -234,6 +236,7 @@ impl CamCountApp {
         )));
         self.gui_lenh(Command::SetShowMask(self.hien_vung_chuyen_dong));
         // Luồng phân tích mới bắt đầu từ 0: đưa vạch và số đang có xuống để đếm tiếp.
+        self.gui_lenh(Command::SetCaptureOnCross(self.cau_hinh.capture_on_cross));
         self.gui_lenh(Command::SetLine(self.vach()));
         self.gui_lenh(Command::RestoreCount {
             vao: self.so_vao,
@@ -348,6 +351,9 @@ impl CamCountApp {
                 }
                 Event::Captured { kind, result } => self.xu_ly_da_chup(kind, result),
                 Event::Mask(mat_na) => self.nhan_mat_na(ctx, &mat_na),
+                Event::CrossingLogFailed(loi) => {
+                    self.ghi_nhat_ky(format!("Không ghi được {TEP_QUA_VACH}: {loi}"));
+                }
                 Event::Count { vao, ra } => {
                     self.so_vao = vao;
                     self.so_ra = ra;
@@ -447,6 +453,7 @@ impl CamCountApp {
         let nguon = match kind {
             CaptureKind::Motion => "Chuyển động",
             CaptureKind::Manual => "Chụp tay",
+            CaptureKind::Cross => "Qua vạch",
         };
 
         let da_chup = match result {
@@ -480,8 +487,9 @@ impl CamCountApp {
     /// Tắt tự chụp và hiện cảnh báo. Luồng phân tích đã tự tắt phía nó.
     fn dung_tu_chup(&mut self, ly_do: &str) {
         self.canh_bao = Some(ly_do.to_owned());
-        if self.cau_hinh.auto_capture {
+        if self.cau_hinh.auto_capture || self.cau_hinh.capture_on_cross {
             self.cau_hinh.auto_capture = false;
+            self.cau_hinh.capture_on_cross = false;
             self.ghi_nhat_ky(ly_do.to_owned());
         }
     }
@@ -741,6 +749,20 @@ impl CamCountApp {
                 "Tạm dừng — chưa kết nối"
             };
             ui.colored_label(MAU_LOI, ly_do);
+        }
+        if ui
+            .checkbox(
+                &mut self.cau_hinh.capture_on_cross,
+                "Chụp khi có vật qua vạch",
+            )
+            .on_hover_text("Dùng chung thời gian nghỉ với tự chụp")
+            .changed()
+        {
+            self.gui_lenh(Command::SetCaptureOnCross(self.cau_hinh.capture_on_cross));
+            if self.cau_hinh.capture_on_cross {
+                self.canh_bao = None;
+            }
+            self.danh_dau_cau_hinh_doi();
         }
         if ui.button("Đặt lại").clicked() {
             self.so_vao = 0;
