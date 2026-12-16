@@ -537,14 +537,21 @@ mod tests {
         }
         assert_eq!(da_thay, [(7, 3), (8, 3)]);
 
+        // Đặt lại → báo 0–0. Phải chờ báo về rồi mới gửi lệnh kế: lệnh được nhận theo từng
+        // hình, nên hai lệnh gửi sát nhau có thể rơi vào cùng một hình và chỉ báo một lần.
         gui_lenh.send(Command::ResetCount).unwrap();
         gui_hinh.send(hinh(false)).unwrap();
+        let so_sau_dat_lai = nhan_su_kien.iter().find_map(|su_kien| match su_kien {
+            Event::Count { vao, ra } => Some((vao, ra)),
+            _ => None,
+        });
+        assert_eq!(so_sau_dat_lai, Some((0, 0)));
+
+        // Bỏ vạch → cũng báo 0–0.
         gui_lenh.send(Command::SetLine(None)).unwrap();
         gui_hinh.send(hinh(false)).unwrap();
         drop(gui_hinh);
-
-        // Đặt lại → 0–0; bỏ vạch → cũng báo 0–0.
-        assert_eq!(cac_so_dem(&nhan_su_kien), [(0, 0), (0, 0)]);
+        assert_eq!(cac_so_dem(&nhan_su_kien), [(0, 0)]);
     }
 
     #[test]
