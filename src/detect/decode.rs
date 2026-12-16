@@ -8,6 +8,8 @@ pub const SO_COT: usize = 85;
 pub const SO_DONG: usize = 3549;
 /// Vật có điểm thấp hơn mức này bị bỏ qua.
 pub const NGUONG_DIEM: f32 = 0.3;
+/// Hai khung cùng loại chồng nhau quá mức này thì coi là cùng một vật.
+pub const NGUONG_IOU: f32 = 0.45;
 
 /// Một vật mô hình tìm thấy. Toạ độ tính bằng điểm ảnh trên hình gốc.
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +79,36 @@ fn cac_o_luoi() -> impl Iterator<Item = (usize, usize, usize)> {
         let so_o = CANH_VAO / buoc;
         (0..so_o).flat_map(move |hang| (0..so_o).map(move |cot| (cot, hang, buoc)))
     })
+}
+
+/// Mức chồng nhau của hai khung: diện tích phần chung chia diện tích phần hợp.
+/// 0 = không chạm nhau, 1 = trùng khít.
+pub fn iou(a: &Detection, b: &Detection) -> f32 {
+    let rong_chung = (a.x2.min(b.x2) - a.x1.max(b.x1)).max(0.0);
+    let cao_chung = (a.y2.min(b.y2) - a.y1.max(b.y1)).max(0.0);
+    let chung = rong_chung * cao_chung;
+
+    let dien_tich = |d: &Detection| (d.x2 - d.x1).max(0.0) * (d.y2 - d.y1).max(0.0);
+    let hop = dien_tich(a) + dien_tich(b) - chung;
+    if hop > 0.0 { chung / hop } else { 0.0 }
+}
+
+/// Gộp khung trùng: một vật thật thường được nhiều ô lưới cạnh nhau cùng báo.
+/// Giữ khung điểm cao nhất, bỏ các khung **cùng loại** chồng lên nó quá `iou_thr`.
+/// Kết quả xếp theo điểm từ cao xuống thấp.
+pub fn nms(mut dets: Vec<Detection>, iou_thr: f32) -> Vec<Detection> {
+    dets.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+    let mut giu_lai: Vec<Detection> = Vec::new();
+    for vat in dets {
+        let bi_trung = giu_lai
+            .iter()
+            .any(|da_giu| da_giu.class_id == vat.class_id && iou(da_giu, &vat) > iou_thr);
+        if !bi_trung {
+            giu_lai.push(vat);
+        }
+    }
+    giu_lai
 }
 
 #[cfg(test)]
@@ -196,5 +228,125 @@ mod tests {
         dat_dong(&mut output, 12, [0.5, 0.5, 1000.0, 0.0, 1.0], 3, 1.0);
         dat_dong(&mut output, 13, [0.5, 0.5, 0.0, 0.0, f32::NAN], 3, 1.0);
         assert_eq!(decode(&output, 1.0, NGUONG_DIEM).len(), 1);
+    }
+
+    fn khung(x1: f32, y1: f32, x2: f32, y2: f32, score: f32, class_id: usize) -> Detection {
+        Detection {
+            x1,
+            y1,
+            x2,
+            y2,
+            score,
+            class_id,
+        }
+    }
+
+    #[test]
+    fn iou_trung_khit() {
+        let a = khung(10.0, 20.0, 110.0, 220.0, 0.9, 0);
+        assert_eq!(iou(&a, &a.clone()), 1.0);
+    }
+
+    #[test]
+    fn iou_khong_cham() {
+        let a = khung(0.0, 0.0, 10.0, 10.0, 0.9, 0);
+        let b = khung(20.0, 20.0, 30.0, 30.0, 0.9, 0);
+        assert_eq!(iou(&a, &b), 0.0);
+        // Chỉ chạm cạnh, không có diện tích chung.
+        let ke = khung(10.0, 0.0, 20.0, 10.0, 0.9, 0);
+        assert_eq!(iou(&a, &ke), 0.0);
+    }
+
+    #[test]
+    fn iou_mot_nua() {
+        // Hai khung 10×10 lệch nhau nửa chiều rộng: chung 50, hợp 150.
+        let a = khung(0.0, 0.0, 10.0, 10.0, 0.9, 0);
+        let b = khung(5.0, 0.0, 15.0, 10.0, 0.9, 0);
+        assert!(gan_bang(iou(&a, &b), 1.0 / 3.0));
+        assert!(gan_bang(iou(&b, &a), 1.0 / 3.0));
+    }
+
+    #[test]
+    fn iou_khung_nam_trong_khung() {
+        let lon = khung(0.0, 0.0, 10.0, 10.0, 0.9, 0);
+        let nho = khung(0.0, 0.0, 5.0, 5.0, 0.9, 0);
+        assert!(gan_bang(iou(&lon, &nho), 0.25));
+    }
+
+    #[test]
+    fn iou_khung_khong_co_dien_tich() {
+        let diem = khung(5.0, 5.0, 5.0, 5.0, 0.9, 0);
+        assert_eq!(iou(&diem, &diem.clone()), 0.0);
+        // Khung bị lộn ngược (x2 < x1) cũng coi như rỗng, không cho ra số âm.
+        let nguoc = khung(10.0, 10.0, 0.0, 0.0, 0.9, 0);
+        let thuong = khung(0.0, 0.0, 10.0, 10.0, 0.9, 0);
+        assert_eq!(iou(&nguoc, &thuong), 0.0);
+    }
+
+    #[test]
+    fn nms_giu_khung_diem_cao() {
+        // Ba khung gần như trùng nhau quanh một vật; khung điểm cao nhất nằm giữa danh sách.
+        let cac_khung = vec![
+            khung(0.0, 0.0, 100.0, 100.0, 0.6, 0),
+            khung(2.0, 2.0, 102.0, 102.0, 0.9, 0),
+            khung(4.0, 0.0, 104.0, 100.0, 0.7, 0),
+        ];
+        let giu_lai = nms(cac_khung, NGUONG_IOU);
+        assert_eq!(giu_lai.len(), 1);
+        assert_eq!(giu_lai[0].score, 0.9);
+        assert_eq!(giu_lai[0].x1, 2.0);
+    }
+
+    #[test]
+    fn nms_khac_loai_khong_gop() {
+        // Hai khung trùng khít nhưng khác loại (ví dụ người và ba lô): giữ cả hai.
+        let cac_khung = vec![
+            khung(0.0, 0.0, 100.0, 100.0, 0.9, 0),
+            khung(0.0, 0.0, 100.0, 100.0, 0.8, 24),
+        ];
+        assert_eq!(nms(cac_khung, NGUONG_IOU).len(), 2);
+    }
+
+    #[test]
+    fn nms_hai_vat_xa_nhau_giu_ca_hai() {
+        let cac_khung = vec![
+            khung(0.0, 0.0, 100.0, 100.0, 0.5, 0),
+            khung(300.0, 0.0, 400.0, 100.0, 0.9, 0),
+        ];
+        let giu_lai = nms(cac_khung, NGUONG_IOU);
+        // Kết quả xếp theo điểm giảm dần.
+        assert_eq!(giu_lai.len(), 2);
+        assert_eq!((giu_lai[0].score, giu_lai[1].score), (0.9, 0.5));
+    }
+
+    #[test]
+    fn nms_khung_da_bi_bo_khong_loai_khung_khac() {
+        // A chồng B, B chồng C, nhưng A không chồng C. B bị A loại,
+        // và vì B đã bị loại nên C vẫn được giữ.
+        let a = khung(0.0, 0.0, 100.0, 100.0, 0.9, 0);
+        let b = khung(40.0, 0.0, 140.0, 100.0, 0.8, 0);
+        let c = khung(80.0, 0.0, 180.0, 100.0, 0.7, 0);
+        assert!(iou(&a, &b) < NGUONG_IOU); // 60/140 ≈ 0.43: chưa đủ để gộp
+        let giu_lai = nms(vec![a.clone(), b.clone(), c.clone()], 0.4);
+        let cac_diem: Vec<f32> = giu_lai.iter().map(|vat| vat.score).collect();
+        assert_eq!(cac_diem, [0.9, 0.7]);
+
+        // Với ngưỡng mặc định 0.45 thì không cặp nào đủ chồng nhau: giữ cả ba.
+        assert_eq!(nms(vec![a, b, c], NGUONG_IOU).len(), 3);
+    }
+
+    #[test]
+    fn nms_dung_nguong_thi_chua_gop() {
+        // IoU đúng bằng 1/3; ngưỡng 1/3 thì chưa vượt nên giữ cả hai.
+        let a = khung(0.0, 0.0, 10.0, 10.0, 0.9, 0);
+        let b = khung(5.0, 0.0, 15.0, 10.0, 0.8, 0);
+        let muc = iou(&a, &b);
+        assert_eq!(nms(vec![a.clone(), b.clone()], muc).len(), 2);
+        assert_eq!(nms(vec![a, b], muc - 0.01).len(), 1);
+    }
+
+    #[test]
+    fn nms_danh_sach_rong() {
+        assert!(nms(Vec::new(), NGUONG_IOU).is_empty());
     }
 }
