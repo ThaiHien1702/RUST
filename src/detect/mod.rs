@@ -1,3 +1,9 @@
+// Bước C5 mới gọi tới hai phần này; tới đó thì bỏ các dòng `allow`.
+#[allow(dead_code)]
+pub mod decode;
+#[allow(dead_code)]
+pub mod preprocess;
+
 use ort::environment::Environment;
 use ort::session::Session;
 use std::path::Path;
