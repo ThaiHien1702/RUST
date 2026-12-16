@@ -2,7 +2,8 @@ use crate::analysis::{self, Command, Event};
 use crate::blob::Blob;
 use crate::capture::{DaChup, NoiLuu};
 use crate::config::Config;
-use crate::detect::{self, ObjectCounter};
+use crate::detect::decode::Detection;
+use crate::detect::{self, ObjectCounter, coco};
 use crate::line::Line;
 use crate::motion::{MASK_H, MASK_W};
 use crate::source::{self, ReaderHandle, SourceKind, SourceStatus};
@@ -12,6 +13,7 @@ use eframe::egui;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const TEP_CAU_HINH: &str = "config.toml";
@@ -25,6 +27,11 @@ const MAU_LOI: egui::Color32 = egui::Color32::from_rgb(200, 40, 40);
 const MAU_VUNG_CHUYEN_DONG: [u8; 4] = [255, 0, 0, 110];
 const MAU_KHUNG_CUM: egui::Color32 = egui::Color32::from_rgb(255, 220, 0);
 const MAU_VACH: egui::Color32 = egui::Color32::from_rgb(0, 230, 120);
+/// Khung của loại vật đang đếm, và khung mờ hơn cho các loại khác.
+const MAU_VAT_DANG_DEM: egui::Color32 = egui::Color32::from_rgb(0, 200, 255);
+const MAU_VAT_KHAC: egui::Color32 = egui::Color32::from_rgb(190, 190, 190);
+/// Kết quả AI cũ hơn mức này thì không còn được coi là "đang có".
+const AI_CU_SAU: Duration = Duration::from_secs(2);
 /// Vạch ngắn hơn bấy nhiêu (toạ độ 0–1) thì coi là bấm nhầm.
 const VACH_NGAN_NHAT: f32 = 0.05;
 /// Độ dài mũi tên chỉ chiều "Vào", theo toạ độ 0–1.
@@ -33,8 +40,8 @@ const DAI_MUI_TEN: f32 = 0.08;
 /// Tình trạng của phần đếm bằng AI.
 enum TrangThaiAi {
     DangNap(Receiver<Result<ObjectCounter, String>>),
-    /// Giữ bộ đếm ở đây cho tới khi luồng phân tích dùng tới nó (bước C5).
-    SanSang(#[allow(dead_code)] ObjectCounter),
+    /// Mô hình dùng chung: mỗi lần kết nối, luồng phân tích nhận một tay cầm tới nó.
+    SanSang(Arc<Mutex<ObjectCounter>>),
     /// Phần đếm tắt, kèm câu giải thích hiện cho người dùng.
     Tat(String),
 }
@@ -97,6 +104,13 @@ pub struct CamCountApp {
     cac_cum: Vec<Blob>,
     /// Các vật đang theo dõi, để ghi số định danh lên hình.
     cac_vat: Vec<Track>,
+    /// Các vật mô hình AI tìm thấy ở lần chạy gần nhất, trên hình cỡ `co_hinh_ai`.
+    vat_ai: Vec<Detection>,
+    co_hinh_ai: (u32, u32),
+    /// Lúc nhận kết quả AI gần nhất; `None` = chưa có hoặc đã bỏ.
+    ai_luc: Option<Instant>,
+    ai_ms: f32,
+    loi_ai: Option<String>,
     ve_vach: VeVach,
     /// Số vật đã qua vạch, theo báo cáo gần nhất của luồng phân tích.
     so_vao: u64,
@@ -153,6 +167,11 @@ impl CamCountApp {
             lop_phu: None,
             cac_cum: Vec::new(),
             cac_vat: Vec::new(),
+            vat_ai: Vec::new(),
+            co_hinh_ai: (0, 0),
+            ai_luc: None,
+            ai_ms: 0.0,
+            loi_ai: None,
             ve_vach: VeVach::Khong,
             so_vao: 0,
             so_ra: 0,
@@ -254,6 +273,9 @@ impl CamCountApp {
             vao: self.so_vao,
             ra: self.so_ra,
         });
+        self.loi_ai = None;
+        self.giao_mo_hinh();
+        self.gui_lenh(Command::SetAiEnabled(self.cau_hinh.ai_enabled));
         self.ghi_nhat_ky(format!("Kết nối tới {}", nguon.mo_ta()));
     }
 
@@ -263,10 +285,34 @@ impl CamCountApp {
         self.lop_phu = None;
         self.cac_cum.clear();
         self.cac_vat.clear();
+        self.bo_ket_qua_ai();
         self.dang_chuyen_dong = false;
         self.ti_le = 0.0;
         self.hinh_moi_giay = 0.0;
         self.ghi_nhat_ky("Đã ngắt nguồn hình".to_owned());
+    }
+
+    /// Đưa mô hình AI (nếu đã nạp xong) cho luồng phân tích đang chạy.
+    fn giao_mo_hinh(&self) {
+        if let TrangThaiAi::SanSang(mo_hinh) = &self.ai {
+            self.gui_lenh(Command::SetDetector(Box::new(mo_hinh.clone())));
+        }
+    }
+
+    fn bo_ket_qua_ai(&mut self) {
+        self.vat_ai.clear();
+        self.ai_luc = None;
+    }
+
+    /// Kết quả AI còn mới và nguồn hình đang chạy thì mới đáng tin.
+    fn ket_qua_ai_con_moi(&self) -> bool {
+        self.dang_co_hinh() && self.ai_luc.is_some_and(|luc| luc.elapsed() < AI_CU_SAU)
+    }
+
+    /// Số vật thuộc loại đang chọn; `None` khi không có kết quả đáng tin.
+    fn so_dang_co(&self) -> Option<usize> {
+        self.ket_qua_ai_con_moi()
+            .then(|| dem_theo_loai(&self.vat_ai, self.cau_hinh.count_class))
     }
 
     fn vach(&self) -> Option<Line> {
@@ -364,6 +410,25 @@ impl CamCountApp {
                 }
                 Event::Captured { kind, result } => self.xu_ly_da_chup(kind, result),
                 Event::Mask(mat_na) => self.nhan_mat_na(ctx, &mat_na),
+                Event::Objects {
+                    cac_vat,
+                    rong,
+                    cao,
+                    mat_ms,
+                } => {
+                    // Kết quả có thể tới muộn, sau khi người dùng đã tắt AI.
+                    if self.cau_hinh.ai_enabled {
+                        self.vat_ai = cac_vat;
+                        self.co_hinh_ai = (rong, cao);
+                        self.ai_luc = Some(Instant::now());
+                        self.ai_ms = mat_ms;
+                    }
+                }
+                Event::AiFailed(loi) => {
+                    self.ghi_nhat_ky(format!("Mô hình AI gặp lỗi và đã dừng: {loi}"));
+                    self.loi_ai = Some(loi);
+                    self.bo_ket_qua_ai();
+                }
                 Event::CrossingLogFailed(loi) => {
                     self.ghi_nhat_ky(format!("Không ghi được {TEP_QUA_VACH}: {loi}"));
                 }
@@ -426,7 +491,9 @@ impl CamCountApp {
                     bo_dem.input_shape(),
                     bo_dem.output_shape()
                 ));
-                self.ai = TrangThaiAi::SanSang(bo_dem);
+                self.ai = TrangThaiAi::SanSang(Arc::new(Mutex::new(bo_dem)));
+                // Nếu người dùng đã kết nối trước khi mô hình nạp xong thì giao luôn.
+                self.giao_mo_hinh();
             }
             Err(loi) => {
                 self.ghi_nhat_ky(format!("Phần đếm bằng AI đang tắt: {loi}"));
@@ -480,6 +547,8 @@ impl CamCountApp {
                 self.lop_phu = None;
                 self.cac_cum.clear();
                 self.cac_vat.clear();
+                self.vat_ai.clear();
+                self.ai_luc = None;
                 if !da_bao {
                     self.ghi_nhat_ky(format!("Mất kết nối: {reason}. Đang tự thử lại…"));
                 }
@@ -714,17 +783,7 @@ impl CamCountApp {
 
                 ui.separator();
                 ui.heading("Đếm bằng AI");
-                match &self.ai {
-                    TrangThaiAi::DangNap(_) => {
-                        ui.label("Đang nạp mô hình…");
-                    }
-                    TrangThaiAi::SanSang(_) => {
-                        ui.label("Mô hình đã sẵn sàng");
-                    }
-                    TrangThaiAi::Tat(ly_do) => {
-                        ui.colored_label(MAU_LOI, format!("{ly_do} — phần đếm đang tắt"));
-                    }
-                }
+                self.ve_khung_ai(ui);
 
                 ui.separator();
                 ui.heading("Lưu trữ");
@@ -740,6 +799,76 @@ impl CamCountApp {
                     ui.colored_label(MAU_LOI, canh_bao);
                 }
             });
+    }
+
+    /// Trạng thái mô hình, ô bật/tắt, ô chọn loại vật và số đang có.
+    fn ve_khung_ai(&mut self, ui: &mut egui::Ui) {
+        match &self.ai {
+            TrangThaiAi::DangNap(_) => {
+                ui.label("Đang nạp mô hình…");
+                return;
+            }
+            TrangThaiAi::Tat(ly_do) => {
+                ui.colored_label(MAU_LOI, format!("{ly_do} — phần đếm đang tắt"));
+                return;
+            }
+            TrangThaiAi::SanSang(_) => {}
+        }
+
+        if ui
+            .checkbox(&mut self.cau_hinh.ai_enabled, "Bật đếm bằng AI")
+            .on_hover_text("Chạy mô hình liên tục, tốn CPU hơn")
+            .changed()
+        {
+            self.gui_lenh(Command::SetAiEnabled(self.cau_hinh.ai_enabled));
+            if !self.cau_hinh.ai_enabled {
+                self.bo_ket_qua_ai();
+            }
+            self.danh_dau_cau_hinh_doi();
+        }
+
+        let loai_cu = self.cau_hinh.count_class;
+        ui.horizontal(|ui| {
+            ui.label("Loại:");
+            egui::ComboBox::from_id_salt("loai_vat")
+                .width(150.0)
+                .selected_text(coco::ten(self.cau_hinh.count_class))
+                .show_ui(ui, |ui| {
+                    for (so, ten) in coco::NAMES.iter().enumerate() {
+                        ui.selectable_value(&mut self.cau_hinh.count_class, so, *ten);
+                    }
+                });
+        });
+        if self.cau_hinh.count_class != loai_cu {
+            self.danh_dau_cau_hinh_doi();
+        }
+
+        if let Some(loi) = &self.loi_ai {
+            ui.colored_label(
+                MAU_LOI,
+                format!("Mô hình gặp lỗi: {loi}. Bấm Ngắt rồi Kết nối để thử lại."),
+            );
+            return;
+        }
+
+        // Không có kết quả đáng tin (mất hình, AI tắt, kết quả quá cũ) thì không đoán số.
+        match self.so_dang_co() {
+            Some(so) => {
+                ui.label(
+                    egui::RichText::new(format!("Đang có: {so}"))
+                        .size(22.0)
+                        .strong(),
+                );
+                ui.label(format!("AI: {:.0} ms mỗi hình", self.ai_ms));
+            }
+            None => {
+                ui.label(egui::RichText::new("Đang có: —").size(22.0).strong());
+            }
+        }
+        if self.ai_luc.is_some() {
+            // Vẽ lại sau một lúc để số tự chuyển thành "—" khi kết quả hết mới.
+            ui.ctx().request_repaint_after(AI_CU_SAU);
+        }
     }
 
     /// Các nút vẽ vạch và số đếm Vào / Ra / Tổng.
@@ -860,7 +989,35 @@ impl CamCountApp {
                 tam + egui::vec2(8.0, 0.0),
                 format!("#{}", vat.id),
                 MAU_KHUNG_CUM,
+                20.0,
             );
+        }
+
+        if self.ket_qua_ai_con_moi() {
+            for vat in &self.vat_ai {
+                let Some(o) = khung_cua_vat(vat, self.co_hinh_ai, khung) else {
+                    continue;
+                };
+                // Loại đang đếm vẽ đậm; các loại khác vẽ mờ để biết mô hình còn thấy gì.
+                let (mau, net, co_chu) = if vat.class_id == self.cau_hinh.count_class {
+                    (MAU_VAT_DANG_DEM, 3.0_f32, 18.0)
+                } else {
+                    (MAU_VAT_KHAC, 1.0_f32, 13.0)
+                };
+                ui.painter().rect_stroke(
+                    o,
+                    0.0,
+                    egui::Stroke::new(net, mau),
+                    egui::StrokeKind::Inside,
+                );
+                ve_chu_co_bong(
+                    ui,
+                    o.min + egui::vec2(4.0, 10.0),
+                    format!("{} {:.0}%", coco::ten(vat.class_id), vat.score * 100.0),
+                    mau,
+                    co_chu,
+                );
+            }
         }
 
         if let Some(vach) = self.vach() {
@@ -1020,14 +1177,37 @@ fn khung_cua_cum(cum: &Blob, khung: egui::Rect) -> egui::Rect {
     )
 }
 
+/// Số vật thuộc một loại trong danh sách mô hình trả về.
+fn dem_theo_loai(cac_vat: &[Detection], class_id: usize) -> usize {
+    cac_vat
+        .iter()
+        .filter(|vat| vat.class_id == class_id)
+        .count()
+}
+
+/// Đổi khung của vật (điểm ảnh trên hình cỡ `co_hinh`) sang toạ độ màn hình,
+/// cắt gọn trong `khung`. `None` nếu không còn phần nào nằm trong hình.
+fn khung_cua_vat(vat: &Detection, co_hinh: (u32, u32), khung: egui::Rect) -> Option<egui::Rect> {
+    if co_hinh.0 == 0 || co_hinh.1 == 0 {
+        return None;
+    }
+    let (rong, cao) = (co_hinh.0 as f32, co_hinh.1 as f32);
+    let o = egui::Rect::from_min_max(
+        diem_man_hinh((vat.x1 / rong, vat.y1 / cao), khung),
+        diem_man_hinh((vat.x2 / rong, vat.y2 / cao), khung),
+    )
+    .intersect(khung);
+    (o.width() > 0.0 && o.height() > 0.0).then_some(o)
+}
+
 /// Chữ màu kèm bóng đen lệch 1 điểm, để đọc được trên cả nền sáng lẫn nền tối.
-fn ve_chu_co_bong(ui: &egui::Ui, vi_tri: egui::Pos2, chu: String, mau: egui::Color32) {
+fn ve_chu_co_bong(ui: &egui::Ui, vi_tri: egui::Pos2, chu: String, mau: egui::Color32, co_chu: f32) {
     for (lech, mau) in [(1.0_f32, egui::Color32::BLACK), (0.0_f32, mau)] {
         ui.painter().text(
             vi_tri + egui::vec2(lech, lech),
             egui::Align2::LEFT_CENTER,
             &chu,
-            egui::FontId::proportional(20.0),
+            egui::FontId::proportional(co_chu),
             mau,
         );
     }
@@ -1045,7 +1225,13 @@ fn ve_vach_dem(ui: &egui::Ui, vach: Line, khung: egui::Rect) {
     let (goc, ngon) = (diem_man_hinh(goc, khung), diem_man_hinh(ngon, khung));
     ui.painter()
         .arrow(goc, ngon - goc, egui::Stroke::new(3.0_f32, MAU_VACH));
-    ve_chu_co_bong(ui, ngon + egui::vec2(6.0, 0.0), "Vào".to_owned(), MAU_VACH);
+    ve_chu_co_bong(
+        ui,
+        ngon + egui::vec2(6.0, 0.0),
+        "Vào".to_owned(),
+        MAU_VACH,
+        20.0,
+    );
 }
 
 /// Gốc và ngọn (toạ độ 0–1) của mũi tên chỉ chiều "Vào": từ giữa vạch sang bên dương.
@@ -1141,6 +1327,48 @@ mod tests {
         // Khung chưa có kích thước thì không chia cho 0.
         let rong = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(0.0, 0.0));
         assert_eq!(diem_chuan_hoa(egui::pos2(0.0, 0.0), rong), None);
+    }
+
+    fn vat(x1: f32, y1: f32, x2: f32, y2: f32, class_id: usize) -> Detection {
+        Detection {
+            x1,
+            y1,
+            x2,
+            y2,
+            score: 0.9,
+            class_id,
+        }
+    }
+
+    #[test]
+    fn dem_chi_tinh_loai_dang_chon() {
+        let cac_vat = [
+            vat(0.0, 0.0, 1.0, 1.0, 0),
+            vat(0.0, 0.0, 1.0, 1.0, 39),
+            vat(0.0, 0.0, 1.0, 1.0, 0),
+        ];
+        assert_eq!(dem_theo_loai(&cac_vat, 0), 2);
+        assert_eq!(dem_theo_loai(&cac_vat, 39), 1);
+        assert_eq!(dem_theo_loai(&cac_vat, 41), 0);
+        assert_eq!(dem_theo_loai(&[], 0), 0);
+    }
+
+    #[test]
+    fn khung_vat_theo_khung_hinh() {
+        // Hình 640×480 vẽ nhỏ lại một nửa, đặt lệch (100, 50) trên màn hình.
+        let khung = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(320.0, 240.0));
+        let o = khung_cua_vat(&vat(160.0, 120.0, 480.0, 360.0, 0), (640, 480), khung).unwrap();
+        assert_eq!(o.min, egui::pos2(180.0, 110.0));
+        assert_eq!(o.max, egui::pos2(340.0, 230.0));
+
+        // Khung thò ra ngoài hình bị cắt gọn lại.
+        let o = khung_cua_vat(&vat(-50.0, -50.0, 700.0, 240.0, 0), (640, 480), khung).unwrap();
+        assert_eq!(o.min, khung.min);
+        assert_eq!(o.max, egui::pos2(420.0, 170.0));
+
+        // Nằm hẳn ngoài hình, hoặc chưa biết cỡ hình: không vẽ.
+        assert!(khung_cua_vat(&vat(700.0, 0.0, 800.0, 100.0, 0), (640, 480), khung).is_none());
+        assert!(khung_cua_vat(&vat(0.0, 0.0, 10.0, 10.0, 0), (0, 0), khung).is_none());
     }
 
     #[test]

@@ -1,6 +1,8 @@
 use crate::blob::{self, Blob};
 use crate::capture::{self, DaChup, NoiLuu};
 use crate::cooldown::Cooldown;
+use crate::detect::Detector;
+use crate::detect::decode::Detection;
 use crate::eventlog;
 use crate::frame::Frame;
 use crate::line::{self, Direction, Line, LineCounter};
@@ -9,7 +11,7 @@ use crate::storage::{CaptureKind, LimitOutcome};
 use crate::track::{self, Track, Tracker};
 use eframe::egui;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 /// Lệnh từ giao diện gửi xuống luồng phân tích.
@@ -32,6 +34,10 @@ pub enum Command {
     },
     /// Bật/tắt chụp ảnh khi có vật qua vạch.
     SetCaptureOnCross(bool),
+    /// Giao bộ tìm vật (mô hình AI) cho luồng phân tích.
+    SetDetector(Box<dyn Detector>),
+    /// Bật/tắt việc chạy mô hình AI.
+    SetAiEnabled(bool),
 }
 
 /// Kết quả luồng phân tích gửi về giao diện.
@@ -57,6 +63,53 @@ pub enum Event {
     },
     /// Không ghi được một lần qua vạch vào file CSV (số đếm vẫn đúng).
     CrossingLogFailed(String),
+    /// Các vật mô hình AI vừa tìm thấy, toạ độ theo điểm ảnh của hình `rong`×`cao`.
+    Objects {
+        cac_vat: Vec<Detection>,
+        rong: u32,
+        cao: u32,
+        /// Mô hình chạy mất bao nhiêu mili giây cho hình này.
+        mat_ms: f32,
+    },
+    /// Mô hình AI gặp lỗi và đã dừng.
+    AiFailed(String),
+}
+
+/// Đường liên lạc với luồng chạy mô hình AI.
+struct LuongAi {
+    gui_hinh: SyncSender<Arc<Frame>>,
+    ket_qua: Receiver<Result<Event, String>>,
+}
+
+/// Chạy mô hình ở một luồng riêng, vì mỗi hình mất hàng chục mili giây:
+/// làm chung luồng thì việc dò chuyển động và đếm qua vạch sẽ chậm theo.
+fn chay_luong_ai(mut may_do_vat: Box<dyn Detector>) -> LuongAi {
+    // Hàng chờ 1 hình: mô hình đang bận thì hình mới bị bỏ, không dồn lại.
+    let (gui_hinh, nhan_hinh) = sync_channel::<Arc<Frame>>(1);
+    let (gui_ket_qua, ket_qua) = channel();
+
+    std::thread::spawn(move || {
+        while let Ok(hinh) = nhan_hinh.recv() {
+            let bat_dau = Instant::now();
+            let ket_qua = may_do_vat
+                .detect(&hinh)
+                .map(|cac_vat| Event::Objects {
+                    cac_vat,
+                    rong: hinh.width,
+                    cao: hinh.height,
+                    mat_ms: bat_dau.elapsed().as_secs_f32() * 1000.0,
+                })
+                .map_err(|loi| loi.to_string());
+
+            // Gặp lỗi thì báo một lần rồi dừng, không báo lại ở mọi hình.
+            let co_loi = ket_qua.is_err();
+            if gui_ket_qua.send(ket_qua).is_err() || co_loi {
+                return;
+            }
+        }
+    });
+
+    LuongAi { gui_hinh, ket_qua }
 }
 
 /// Tạo luồng phân tích: nhận hình, phát hiện chuyển động, chụp và lưu ảnh.
@@ -75,6 +128,8 @@ pub fn spawn(
         let mut may_theo_doi = Tracker::new(track::KHOANG_CACH_LON_NHAT, track::SO_HINH_MAT_DAU);
         let mut bo_dem: Option<LineCounter> = None;
         let mut chup_khi_qua_vach = false;
+        let mut luong_ai: Option<LuongAi> = None;
+        let mut bat_ai = false;
 
         // Vòng lặp kết thúc khi luồng đọc hình dừng (đầu gửi bị hủy).
         while let Ok(hinh) = frames.recv() {
@@ -89,6 +144,8 @@ pub fn spawn(
                     Command::CaptureNow => chup_tay = true,
                     Command::SetShowMask(bat) => gui_mat_na = bat,
                     Command::SetCaptureOnCross(bat) => chup_khi_qua_vach = bat,
+                    Command::SetDetector(may_do_vat) => luong_ai = Some(chay_luong_ai(may_do_vat)),
+                    Command::SetAiEnabled(bat) => bat_ai = bat,
                     Command::SetLine(vach) => {
                         bo_dem = vach.map(|vach| LineCounter::new(vach, line::LE_MAC_DINH));
                         so_dem_doi = true;
@@ -105,6 +162,20 @@ pub fn spawn(
                             bo_dem.out_count = ra;
                         }
                         so_dem_doi = true;
+                    }
+                }
+            }
+
+            if let Some(luong_ai) = &luong_ai {
+                // `try_send` không chờ: mô hình còn bận thì bỏ hình này.
+                if bat_ai {
+                    let _ = luong_ai.gui_hinh.try_send(hinh.clone());
+                }
+                // Chuyển các kết quả mô hình đã làm xong về giao diện.
+                for ket_qua in luong_ai.ket_qua.try_iter() {
+                    let su_kien = ket_qua.unwrap_or_else(Event::AiFailed);
+                    if events.send(su_kien).is_err() {
+                        return;
                     }
                 }
             }
@@ -216,7 +287,141 @@ pub fn spawn(
 mod tests {
     use super::*;
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{SyncSender, channel, sync_channel};
+
+    /// Bộ tìm vật giả: luôn trả về một người ở cùng một chỗ, hoặc luôn báo lỗi.
+    struct MayGia {
+        so_lan_goi: Arc<AtomicUsize>,
+        bao_loi: bool,
+    }
+
+    impl Detector for MayGia {
+        fn detect(&mut self, _frame: &Frame) -> anyhow::Result<Vec<Detection>> {
+            self.so_lan_goi.fetch_add(1, Ordering::SeqCst);
+            if self.bao_loi {
+                anyhow::bail!("mô hình giả bị hỏng");
+            }
+            Ok(vec![nguoi_gia()])
+        }
+    }
+
+    fn nguoi_gia() -> Detection {
+        Detection {
+            x1: 10.0,
+            y1: 20.0,
+            x2: 110.0,
+            y2: 220.0,
+            score: 0.9,
+            class_id: 0,
+        }
+    }
+
+    /// Gửi hình đều đặn cho tới khi nhận được sự kiện thoả `la_cai_can_tim`.
+    /// Kết quả AI tới không đồng bộ với hình, nên phải vừa gửi vừa chờ.
+    fn gui_hinh_toi_khi(
+        gui_hinh: &SyncSender<Arc<Frame>>,
+        nhan_su_kien: &Receiver<Event>,
+        la_cai_can_tim: impl Fn(&Event) -> bool,
+    ) -> Event {
+        for _ in 0..1000 {
+            gui_hinh.send(hinh(false)).unwrap();
+            if let Some(su_kien) = nhan_su_kien
+                .try_iter()
+                .find(|su_kien| la_cai_can_tim(su_kien))
+            {
+                return su_kien;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("chờ 5 giây mà không thấy sự kiện mong đợi");
+    }
+
+    #[test]
+    fn ai_bao_vat_ve_giao_dien() {
+        let tam = tempfile::tempdir().unwrap();
+        let (gui_hinh, gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
+        let may = MayGia {
+            so_lan_goi: Arc::new(AtomicUsize::new(0)),
+            bao_loi: false,
+        };
+        gui_lenh.send(Command::SetDetector(Box::new(may))).unwrap();
+        gui_lenh.send(Command::SetAiEnabled(true)).unwrap();
+
+        let su_kien = gui_hinh_toi_khi(&gui_hinh, &nhan_su_kien, |su_kien| {
+            matches!(su_kien, Event::Objects { .. })
+        });
+        let Event::Objects {
+            cac_vat,
+            rong,
+            cao,
+            mat_ms,
+        } = su_kien
+        else {
+            unreachable!()
+        };
+        assert_eq!(cac_vat, [nguoi_gia()]);
+        assert_eq!((rong, cao), (640, 360));
+        assert!(mat_ms >= 0.0);
+    }
+
+    #[test]
+    fn ai_tat_thi_khong_chay_mo_hinh() {
+        let tam = tempfile::tempdir().unwrap();
+        let (gui_hinh, gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
+        let so_lan_goi = Arc::new(AtomicUsize::new(0));
+        let may = MayGia {
+            so_lan_goi: so_lan_goi.clone(),
+            bao_loi: false,
+        };
+        // Có mô hình nhưng chưa ai bật.
+        gui_lenh.send(Command::SetDetector(Box::new(may))).unwrap();
+
+        for _ in 0..10 {
+            gui_hinh.send(hinh(false)).unwrap();
+        }
+        drop(gui_hinh);
+
+        // Đọc hết sự kiện = luồng phân tích đã xử lý xong cả 10 hình.
+        let co_ket_qua_ai = nhan_su_kien
+            .iter()
+            .any(|su_kien| matches!(su_kien, Event::Objects { .. } | Event::AiFailed(_)));
+        assert!(!co_ket_qua_ai);
+        assert_eq!(so_lan_goi.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn ai_loi_thi_bao_mot_lan_roi_dung() {
+        let tam = tempfile::tempdir().unwrap();
+        let (gui_hinh, gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
+        let so_lan_goi = Arc::new(AtomicUsize::new(0));
+        let may = MayGia {
+            so_lan_goi: so_lan_goi.clone(),
+            bao_loi: true,
+        };
+        gui_lenh.send(Command::SetDetector(Box::new(may))).unwrap();
+        gui_lenh.send(Command::SetAiEnabled(true)).unwrap();
+
+        let su_kien = gui_hinh_toi_khi(&gui_hinh, &nhan_su_kien, |su_kien| {
+            matches!(su_kien, Event::AiFailed(_))
+        });
+        let Event::AiFailed(loi) = su_kien else {
+            unreachable!()
+        };
+        assert!(loi.contains("mô hình giả bị hỏng"));
+
+        // Các hình sau đó không làm mô hình chạy lại hay báo lỗi thêm.
+        for _ in 0..10 {
+            gui_hinh.send(hinh(false)).unwrap();
+        }
+        drop(gui_hinh);
+        let so_loi_them = nhan_su_kien
+            .iter()
+            .filter(|su_kien| matches!(su_kien, Event::AiFailed(_) | Event::Objects { .. }))
+            .count();
+        assert_eq!(so_loi_them, 0);
+        assert_eq!(so_lan_goi.load(Ordering::SeqCst), 1);
+    }
 
     fn hinh(co_khoi_trang: bool) -> Arc<Frame> {
         let (rong, cao) = (640u32, 360u32);
@@ -280,6 +485,9 @@ mod tests {
                 }
                 Event::Count { .. } | Event::CrossingLogFailed(_) => {
                     panic!("không được báo số đếm khi chưa ai đặt vạch")
+                }
+                Event::Objects { .. } | Event::AiFailed(_) => {
+                    panic!("không được chạy AI khi chưa ai giao mô hình")
                 }
             })
             .collect();

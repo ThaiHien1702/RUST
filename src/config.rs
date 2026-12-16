@@ -24,6 +24,10 @@ pub struct Config {
     pub line: Option<[f32; 4]>,
     /// Có chụp ảnh mỗi khi có vật qua vạch không.
     pub capture_on_cross: bool,
+    /// Có chạy mô hình AI để đếm vật không (tốn CPU).
+    pub ai_enabled: bool,
+    /// Loại vật đang đếm, theo số thứ tự trong 80 loại của COCO (0 = người).
+    pub count_class: usize,
 }
 
 impl Default for Config {
@@ -37,6 +41,8 @@ impl Default for Config {
             max_capture_bytes: 5 * 1024 * 1024 * 1024,
             line: None,
             capture_on_cross: false,
+            ai_enabled: true,
+            count_class: 0,
         }
     }
 }
@@ -96,6 +102,7 @@ impl Config {
     fn kep_gia_tri(&mut self) {
         self.sensitivity = self.sensitivity.clamp(0.005, 0.2);
         self.cooldown_secs = self.cooldown_secs.clamp(1, 600);
+        self.count_class = self.count_class.min(crate::detect::coco::NAMES.len() - 1);
         // Vạch có số không hợp lệ (NaN, vô cực) thì coi như chưa vẽ.
         self.line = self
             .line
@@ -140,6 +147,8 @@ mod tests {
             max_capture_bytes: 1_000_000,
             line: Some([0.5, 0.2, 0.5, 0.8]),
             capture_on_cross: true,
+            ai_enabled: false,
+            count_class: 39,
         };
 
         cau_hinh.save(&tep).unwrap();
@@ -219,6 +228,14 @@ mod tests {
         let (cau_hinh, thong_bao) = Config::load(&tep);
         assert_eq!(cau_hinh, Config::default());
         assert!(thong_bao.is_some());
+    }
+
+    #[test]
+    fn loai_vat_ngoai_80_loai_bi_kep() {
+        let thu_muc = tempfile::tempdir().unwrap();
+        let tep = thu_muc.path().join("config.toml");
+        std::fs::write(&tep, "count_class = 500\n").unwrap();
+        assert_eq!(Config::load(&tep).0.count_class, 79);
     }
 
     #[test]
