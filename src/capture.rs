@@ -11,6 +11,8 @@ pub struct NoiLuu {
     pub tep_su_kien: PathBuf,
     /// File CSV ghi từng lần có vật qua vạch.
     pub tep_qua_vach: PathBuf,
+    /// File CSV ghi số vật AI đếm được theo thời gian.
+    pub tep_so_dem: PathBuf,
     pub gioi_han_byte: u64,
 }
 
@@ -60,6 +62,7 @@ mod tests {
             thu_muc_anh: tam.path().join("captures"),
             tep_su_kien: tam.path().join("events.csv"),
             tep_qua_vach: tam.path().join("crossings.csv"),
+            tep_so_dem: tam.path().join("counts.csv"),
             gioi_han_byte: 10_000_000,
         };
         let hinh = Frame::from_raw(4, 4, vec![128; 48]).unwrap();
@@ -81,6 +84,7 @@ mod tests {
             thu_muc_anh: tam.path().join("captures"),
             tep_su_kien: tam.path().join("events.csv"),
             tep_qua_vach: tam.path().join("crossings.csv"),
+            tep_so_dem: tam.path().join("counts.csv"),
             gioi_han_byte: 10, // nhỏ hơn bất kỳ file JPEG nào
         };
         let hinh = Frame::from_raw(4, 4, vec![128; 48]).unwrap();

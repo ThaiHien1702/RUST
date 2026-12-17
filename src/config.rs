@@ -28,6 +28,8 @@ pub struct Config {
     pub ai_enabled: bool,
     /// Loại vật đang đếm, theo số thứ tự trong 80 loại của COCO (0 = người).
     pub count_class: usize,
+    /// Có chụp ảnh mỗi khi số vật AI đếm được thay đổi không.
+    pub capture_on_count: bool,
 }
 
 impl Default for Config {
@@ -43,6 +45,7 @@ impl Default for Config {
             capture_on_cross: false,
             ai_enabled: true,
             count_class: 0,
+            capture_on_count: false,
         }
     }
 }
@@ -149,6 +152,7 @@ mod tests {
             capture_on_cross: true,
             ai_enabled: false,
             count_class: 39,
+            capture_on_count: true,
         };
 
         cau_hinh.save(&tep).unwrap();

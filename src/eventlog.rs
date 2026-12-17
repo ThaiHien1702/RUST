@@ -45,6 +45,27 @@ pub fn append_crossing(
     )
 }
 
+/// Dấu đầu file (BOM) để Excel hiểu file là UTF-8 và hiện đúng tiếng Việt có dấu.
+const BOM: &str = "\u{FEFF}";
+
+/// Ghi thêm một dòng số đếm của AI vào file CSV: lúc nào, loại vật gì, đang có bao nhiêu.
+/// Tạo file kèm dòng tiêu đề nếu chưa có.
+pub fn append_count(path: &Path, time: NaiveDateTime, class: &str, count: usize) -> io::Result<()> {
+    let da_co = path.exists();
+    let mut tep = OpenOptions::new().create(true).append(true).open(path)?;
+
+    if !da_co {
+        writeln!(tep, "{BOM}thoi_gian,loai,so_luong")?;
+    }
+    writeln!(
+        tep,
+        "{},{},{}",
+        time.format("%Y-%m-%d %H:%M:%S"),
+        class,
+        count
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +107,30 @@ mod tests {
              2026-12-15 14:02:11,vao,1,0\n\
              2026-12-15 14:02:20,ra,1,1\n"
         );
+    }
+
+    #[test]
+    fn so_dem_tao_file_co_tieu_de() {
+        let thu_muc = tempfile::tempdir().unwrap();
+        let tep = thu_muc.path().join("counts.csv");
+
+        append_count(&tep, luc(11), "người", 3).unwrap();
+        append_count(&tep, luc(20), "người", 2).unwrap();
+
+        let noi_dung = std::fs::read_to_string(&tep).unwrap();
+        assert_eq!(
+            noi_dung,
+            "\u{FEFF}thoi_gian,loai,so_luong\n\
+             2026-12-15 14:02:11,người,3\n\
+             2026-12-15 14:02:20,người,2\n"
+        );
+    }
+
+    #[test]
+    fn so_dem_khong_ghi_duoc_thi_bao_loi() {
+        let thu_muc = tempfile::tempdir().unwrap();
+        let tep = thu_muc.path().join("khong_co").join("counts.csv");
+        assert!(append_count(&tep, luc(11), "người", 1).is_err());
     }
 
     #[test]

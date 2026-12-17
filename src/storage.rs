@@ -10,6 +10,8 @@ pub enum CaptureKind {
     Manual,
     /// Chụp vì có vật vừa đi qua vạch đếm.
     Cross,
+    /// Chụp vì số vật AI đếm được vừa thay đổi.
+    Count,
 }
 
 impl CaptureKind {
@@ -19,6 +21,7 @@ impl CaptureKind {
             CaptureKind::Motion => "motion",
             CaptureKind::Manual => "manual",
             CaptureKind::Cross => "cross",
+            CaptureKind::Count => "count",
         }
     }
 }

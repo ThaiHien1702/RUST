@@ -1,9 +1,8 @@
-use crate::analysis::{self, Command, Event};
+use crate::analysis::{self, AI_CU_SAU, Command, Event};
 use crate::blob::Blob;
 use crate::capture::{DaChup, NoiLuu};
 use crate::config::Config;
 use crate::detect::decode::Detection;
-use crate::detect::stable::StableCount;
 use crate::detect::{self, ObjectCounter, coco};
 use crate::line::Line;
 use crate::motion::{MASK_H, MASK_W};
@@ -20,6 +19,7 @@ use std::time::{Duration, Instant};
 pub const TEP_CAU_HINH: &str = "config.toml";
 const TEP_SU_KIEN: &str = "events.csv";
 const TEP_QUA_VACH: &str = "crossings.csv";
+const TEP_SO_DEM: &str = "counts.csv";
 const SO_DONG_NHAT_KY: usize = 50;
 /// Chờ bấy lâu sau lần đổi cài đặt cuối rồi mới ghi file, để kéo thanh trượt không ghi liên tục.
 const CHO_TRUOC_KHI_LUU: Duration = Duration::from_millis(500);
@@ -31,8 +31,6 @@ const MAU_VACH: egui::Color32 = egui::Color32::from_rgb(0, 230, 120);
 /// Khung của loại vật đang đếm, và khung mờ hơn cho các loại khác.
 const MAU_VAT_DANG_DEM: egui::Color32 = egui::Color32::from_rgb(0, 200, 255);
 const MAU_VAT_KHAC: egui::Color32 = egui::Color32::from_rgb(190, 190, 190);
-/// Kết quả AI cũ hơn mức này thì không còn được coi là "đang có".
-const AI_CU_SAU: Duration = Duration::from_secs(2);
 /// Vạch ngắn hơn bấy nhiêu (toạ độ 0–1) thì coi là bấm nhầm.
 const VACH_NGAN_NHAT: f32 = 0.05;
 /// Độ dài mũi tên chỉ chiều "Vào", theo toạ độ 0–1.
@@ -111,8 +109,8 @@ pub struct CamCountApp {
     /// Lúc nhận kết quả AI gần nhất; `None` = chưa có hoặc đã bỏ.
     ai_luc: Option<Instant>,
     ai_ms: f32,
-    /// Số đếm đã lọc nhấp nháy, thứ được hiện ở dòng "Đang có".
-    so_on_dinh: StableCount,
+    /// Số đếm đã lọc nhấp nháy do luồng phân tích báo về; `None` = chưa có.
+    so_on_dinh: Option<usize>,
     loi_ai: Option<String>,
     ve_vach: VeVach,
     /// Số vật đã qua vạch, theo báo cáo gần nhất của luồng phân tích.
@@ -174,7 +172,7 @@ impl CamCountApp {
             co_hinh_ai: (0, 0),
             ai_luc: None,
             ai_ms: 0.0,
-            so_on_dinh: StableCount::default(),
+            so_on_dinh: None,
             loi_ai: None,
             ve_vach: VeVach::Khong,
             so_vao: 0,
@@ -200,6 +198,7 @@ impl CamCountApp {
             thu_muc_anh: PathBuf::from(&self.cau_hinh.capture_dir),
             tep_su_kien: PathBuf::from(TEP_SU_KIEN),
             tep_qua_vach: PathBuf::from(TEP_QUA_VACH),
+            tep_so_dem: PathBuf::from(TEP_SO_DEM),
             gioi_han_byte: self.cau_hinh.max_capture_bytes,
         }
     }
@@ -279,6 +278,8 @@ impl CamCountApp {
         });
         self.loi_ai = None;
         self.giao_mo_hinh();
+        self.gui_lenh(Command::SetCountClass(self.cau_hinh.count_class));
+        self.gui_lenh(Command::SetCaptureOnCount(self.cau_hinh.capture_on_count));
         self.gui_lenh(Command::SetAiEnabled(self.cau_hinh.ai_enabled));
         self.ghi_nhat_ky(format!("Kết nối tới {}", nguon.mo_ta()));
     }
@@ -306,7 +307,7 @@ impl CamCountApp {
     fn bo_ket_qua_ai(&mut self) {
         self.vat_ai.clear();
         self.ai_luc = None;
-        self.so_on_dinh.reset();
+        self.so_on_dinh = None;
     }
 
     /// Kết quả AI còn mới và nguồn hình đang chạy thì mới đáng tin.
@@ -318,25 +319,10 @@ impl CamCountApp {
     /// hoặc số chưa giữ nguyên đủ lâu.
     fn so_dang_co(&self) -> Option<usize> {
         if self.ket_qua_ai_con_moi() {
-            self.so_on_dinh.value()
+            self.so_on_dinh
         } else {
             None
         }
-    }
-
-    /// Nhận kết quả mới của mô hình và cập nhật số ổn định.
-    fn nhan_vat_ai(&mut self, cac_vat: Vec<Detection>, co_hinh: (u32, u32), mat_ms: f32) {
-        // Kết quả trước đã quá cũ thì số ổn định cũ không còn đáng tin: tính lại từ đầu.
-        if !self.ket_qua_ai_con_moi() {
-            self.so_on_dinh.reset();
-        }
-        let luc_nay = Instant::now();
-        let so_tho = dem_theo_loai(&cac_vat, self.cau_hinh.count_class);
-        self.so_on_dinh.update(so_tho, luc_nay);
-        self.vat_ai = cac_vat;
-        self.co_hinh_ai = co_hinh;
-        self.ai_luc = Some(luc_nay);
-        self.ai_ms = mat_ms;
     }
 
     fn vach(&self) -> Option<Line> {
@@ -439,11 +425,21 @@ impl CamCountApp {
                     rong,
                     cao,
                     mat_ms,
+                    loai,
+                    on_dinh,
                 } => {
                     // Kết quả có thể tới muộn, sau khi người dùng đã tắt AI.
                     if self.cau_hinh.ai_enabled {
-                        self.nhan_vat_ai(cac_vat, (rong, cao), mat_ms);
+                        // Tương tự, số của loại cũ có thể tới sau khi đã đổi loại.
+                        self.so_on_dinh = on_dinh.filter(|_| loai == self.cau_hinh.count_class);
+                        self.vat_ai = cac_vat;
+                        self.co_hinh_ai = (rong, cao);
+                        self.ai_luc = Some(Instant::now());
+                        self.ai_ms = mat_ms;
                     }
+                }
+                Event::CountLogFailed(loi) => {
+                    self.ghi_nhat_ky(format!("Không ghi được {TEP_SO_DEM}: {loi}"));
                 }
                 Event::AiFailed(loi) => {
                     self.ghi_nhat_ky(format!("Mô hình AI gặp lỗi và đã dừng: {loi}"));
@@ -582,6 +578,7 @@ impl CamCountApp {
             CaptureKind::Motion => "Chuyển động",
             CaptureKind::Manual => "Chụp tay",
             CaptureKind::Cross => "Qua vạch",
+            CaptureKind::Count => "Số đếm đổi",
         };
 
         let da_chup = match result {
@@ -615,9 +612,13 @@ impl CamCountApp {
     /// Tắt tự chụp và hiện cảnh báo. Luồng phân tích đã tự tắt phía nó.
     fn dung_tu_chup(&mut self, ly_do: &str) {
         self.canh_bao = Some(ly_do.to_owned());
-        if self.cau_hinh.auto_capture || self.cau_hinh.capture_on_cross {
+        if self.cau_hinh.auto_capture
+            || self.cau_hinh.capture_on_cross
+            || self.cau_hinh.capture_on_count
+        {
             self.cau_hinh.auto_capture = false;
             self.cau_hinh.capture_on_cross = false;
+            self.cau_hinh.capture_on_count = false;
             self.ghi_nhat_ky(ly_do.to_owned());
         }
     }
@@ -861,7 +862,23 @@ impl CamCountApp {
         });
         if self.cau_hinh.count_class != loai_cu {
             // Số của loại cũ không nói gì về loại mới.
-            self.so_on_dinh.reset();
+            self.so_on_dinh = None;
+            self.gui_lenh(Command::SetCountClass(self.cau_hinh.count_class));
+            self.danh_dau_cau_hinh_doi();
+        }
+
+        if ui
+            .checkbox(
+                &mut self.cau_hinh.capture_on_count,
+                "Chụp khi số đếm thay đổi",
+            )
+            .on_hover_text("Dùng chung thời gian nghỉ với tự chụp")
+            .changed()
+        {
+            self.gui_lenh(Command::SetCaptureOnCount(self.cau_hinh.capture_on_count));
+            if self.cau_hinh.capture_on_count {
+                self.canh_bao = None;
+            }
             self.danh_dau_cau_hinh_doi();
         }
 
@@ -1201,14 +1218,6 @@ fn khung_cua_cum(cum: &Blob, khung: egui::Rect) -> egui::Rect {
     )
 }
 
-/// Số vật thuộc một loại trong danh sách mô hình trả về.
-fn dem_theo_loai(cac_vat: &[Detection], class_id: usize) -> usize {
-    cac_vat
-        .iter()
-        .filter(|vat| vat.class_id == class_id)
-        .count()
-}
-
 /// Đổi khung của vật (điểm ảnh trên hình cỡ `co_hinh`) sang toạ độ màn hình,
 /// cắt gọn trong `khung`. `None` nếu không còn phần nào nằm trong hình.
 fn khung_cua_vat(vat: &Detection, co_hinh: (u32, u32), khung: egui::Rect) -> Option<egui::Rect> {
@@ -1362,19 +1371,6 @@ mod tests {
             score: 0.9,
             class_id,
         }
-    }
-
-    #[test]
-    fn dem_chi_tinh_loai_dang_chon() {
-        let cac_vat = [
-            vat(0.0, 0.0, 1.0, 1.0, 0),
-            vat(0.0, 0.0, 1.0, 1.0, 39),
-            vat(0.0, 0.0, 1.0, 1.0, 0),
-        ];
-        assert_eq!(dem_theo_loai(&cac_vat, 0), 2);
-        assert_eq!(dem_theo_loai(&cac_vat, 39), 1);
-        assert_eq!(dem_theo_loai(&cac_vat, 41), 0);
-        assert_eq!(dem_theo_loai(&[], 0), 0);
     }
 
     #[test]

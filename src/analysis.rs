@@ -1,8 +1,9 @@
 use crate::blob::{self, Blob};
 use crate::capture::{self, DaChup, NoiLuu};
 use crate::cooldown::Cooldown;
-use crate::detect::Detector;
-use crate::detect::decode::Detection;
+use crate::detect::decode::{self, Detection};
+use crate::detect::stable::StableCount;
+use crate::detect::{Detector, coco};
 use crate::eventlog;
 use crate::frame::Frame;
 use crate::line::{self, Direction, Line, LineCounter};
@@ -13,6 +14,11 @@ use eframe::egui;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
+
+/// Kết quả AI cũ hơn mức này thì không còn được coi là "đang có".
+pub const AI_CU_SAU: Duration = Duration::from_secs(2);
+/// Dù số không đổi, cứ bấy lâu lại ghi một dòng vào file số đếm.
+const GHI_SO_DEM_MOI: Duration = Duration::from_secs(60);
 
 /// Lệnh từ giao diện gửi xuống luồng phân tích.
 pub enum Command {
@@ -38,6 +44,10 @@ pub enum Command {
     SetDetector(Box<dyn Detector>),
     /// Bật/tắt việc chạy mô hình AI.
     SetAiEnabled(bool),
+    /// Chọn loại vật cần đếm (số thứ tự trong 80 loại của COCO).
+    SetCountClass(usize),
+    /// Bật/tắt chụp ảnh khi số vật AI đếm được thay đổi.
+    SetCaptureOnCount(bool),
 }
 
 /// Kết quả luồng phân tích gửi về giao diện.
@@ -70,15 +80,102 @@ pub enum Event {
         cao: u32,
         /// Mô hình chạy mất bao nhiêu mili giây cho hình này.
         mat_ms: f32,
+        /// Loại vật đang được đếm lúc có kết quả này.
+        loai: usize,
+        /// Số vật loại đó sau khi lọc nhấp nháy; `None` = chưa giữ nguyên đủ lâu.
+        on_dinh: Option<usize>,
     },
     /// Mô hình AI gặp lỗi và đã dừng.
     AiFailed(String),
+    /// Không ghi được số đếm vào file CSV (số trên màn hình vẫn đúng).
+    CountLogFailed(String),
+}
+
+/// Kết quả một lần chạy mô hình, do luồng AI gửi về luồng phân tích.
+struct KetQuaAi {
+    cac_vat: Vec<Detection>,
+    rong: u32,
+    cao: u32,
+    mat_ms: f32,
+}
+
+/// Giữ số đếm ổn định của loại đang chọn và quyết định lúc nào ghi file, lúc nào chụp.
+struct DemAi {
+    loai: usize,
+    on_dinh: StableCount,
+    /// Lúc nhận kết quả AI gần nhất.
+    ket_qua_cuoi: Option<Instant>,
+    /// Lúc ghi file số đếm gần nhất.
+    ghi_cuoi: Option<Instant>,
+}
+
+/// Điều rút ra được từ một kết quả AI.
+#[derive(Debug, PartialEq)]
+struct BuocDem {
+    on_dinh: Option<usize>,
+    /// Số ổn định vừa đổi từ một số khác (không tính lần đầu có số).
+    vua_doi: bool,
+    /// Số cần ghi vào file ngay bây giờ, nếu có.
+    can_ghi: Option<usize>,
+}
+
+impl DemAi {
+    fn new() -> DemAi {
+        DemAi {
+            loai: 0,
+            on_dinh: StableCount::default(),
+            ket_qua_cuoi: None,
+            ghi_cuoi: None,
+        }
+    }
+
+    /// Đổi loại vật: số của loại cũ không nói gì về loại mới.
+    fn dat_loai(&mut self, loai: usize) {
+        self.loai = loai;
+        self.quen();
+    }
+
+    fn quen(&mut self) {
+        self.on_dinh.reset();
+        self.ket_qua_cuoi = None;
+    }
+
+    fn nhan(&mut self, cac_vat: &[Detection], now: Instant) -> BuocDem {
+        // AI ngừng một lúc (mất hình, bị tắt) thì số cũ không còn đáng tin: tính lại từ đầu.
+        let bi_ngat = self
+            .ket_qua_cuoi
+            .is_some_and(|luc| now.saturating_duration_since(luc) > AI_CU_SAU);
+        if bi_ngat {
+            self.on_dinh.reset();
+        }
+        self.ket_qua_cuoi = Some(now);
+
+        let truoc = self.on_dinh.value();
+        let so_tho = decode::count_class(cac_vat, self.loai);
+        let moi = self.on_dinh.update(so_tho, now);
+        let on_dinh = self.on_dinh.value();
+
+        // Ghi khi số đổi, và ghi nhắc lại định kỳ để file cho thấy ứng dụng vẫn chạy.
+        let den_han = self
+            .ghi_cuoi
+            .is_none_or(|luc| now.saturating_duration_since(luc) >= GHI_SO_DEM_MOI);
+        let can_ghi = on_dinh.filter(|_| moi.is_some() || den_han);
+        if can_ghi.is_some() {
+            self.ghi_cuoi = Some(now);
+        }
+
+        BuocDem {
+            on_dinh,
+            vua_doi: moi.is_some() && truoc.is_some(),
+            can_ghi,
+        }
+    }
 }
 
 /// Đường liên lạc với luồng chạy mô hình AI.
 struct LuongAi {
     gui_hinh: SyncSender<Arc<Frame>>,
-    ket_qua: Receiver<Result<Event, String>>,
+    ket_qua: Receiver<Result<KetQuaAi, String>>,
 }
 
 /// Chạy mô hình ở một luồng riêng, vì mỗi hình mất hàng chục mili giây:
@@ -93,7 +190,7 @@ fn chay_luong_ai(mut may_do_vat: Box<dyn Detector>) -> LuongAi {
             let bat_dau = Instant::now();
             let ket_qua = may_do_vat
                 .detect(&hinh)
-                .map(|cac_vat| Event::Objects {
+                .map(|cac_vat| KetQuaAi {
                     cac_vat,
                     rong: hinh.width,
                     cao: hinh.height,
@@ -130,6 +227,8 @@ pub fn spawn(
         let mut chup_khi_qua_vach = false;
         let mut luong_ai: Option<LuongAi> = None;
         let mut bat_ai = false;
+        let mut dem_ai = DemAi::new();
+        let mut chup_khi_so_doi = false;
 
         // Vòng lặp kết thúc khi luồng đọc hình dừng (đầu gửi bị hủy).
         while let Ok(hinh) = frames.recv() {
@@ -145,7 +244,14 @@ pub fn spawn(
                     Command::SetShowMask(bat) => gui_mat_na = bat,
                     Command::SetCaptureOnCross(bat) => chup_khi_qua_vach = bat,
                     Command::SetDetector(may_do_vat) => luong_ai = Some(chay_luong_ai(may_do_vat)),
-                    Command::SetAiEnabled(bat) => bat_ai = bat,
+                    Command::SetAiEnabled(bat) => {
+                        bat_ai = bat;
+                        if !bat {
+                            dem_ai.quen();
+                        }
+                    }
+                    Command::SetCountClass(loai) => dem_ai.dat_loai(loai),
+                    Command::SetCaptureOnCount(bat) => chup_khi_so_doi = bat,
                     Command::SetLine(vach) => {
                         bo_dem = vach.map(|vach| LineCounter::new(vach, line::LE_MAC_DINH));
                         so_dem_doi = true;
@@ -166,6 +272,7 @@ pub fn spawn(
                 }
             }
 
+            let mut so_ai_vua_doi = false;
             if let Some(luong_ai) = &luong_ai {
                 // `try_send` không chờ: mô hình còn bận thì bỏ hình này.
                 if bat_ai {
@@ -173,7 +280,36 @@ pub fn spawn(
                 }
                 // Chuyển các kết quả mô hình đã làm xong về giao diện.
                 for ket_qua in luong_ai.ket_qua.try_iter() {
-                    let su_kien = ket_qua.unwrap_or_else(Event::AiFailed);
+                    let su_kien = match ket_qua {
+                        Err(loi) => Event::AiFailed(loi),
+                        Ok(ket_qua) => {
+                            let buoc = dem_ai.nhan(&ket_qua.cac_vat, Instant::now());
+                            so_ai_vua_doi |= buoc.vua_doi;
+
+                            if let Some(so) = buoc.can_ghi {
+                                let da_ghi = eventlog::append_count(
+                                    &noi_luu.tep_so_dem,
+                                    chrono::Local::now().naive_local(),
+                                    coco::ten(dem_ai.loai),
+                                    so,
+                                );
+                                if let Err(loi) = da_ghi
+                                    && events.send(Event::CountLogFailed(loi.to_string())).is_err()
+                                {
+                                    return;
+                                }
+                            }
+
+                            Event::Objects {
+                                cac_vat: ket_qua.cac_vat,
+                                rong: ket_qua.rong,
+                                cao: ket_qua.cao,
+                                mat_ms: ket_qua.mat_ms,
+                                loai: dem_ai.loai,
+                                on_dinh: buoc.on_dinh,
+                            }
+                        }
+                    };
                     if events.send(su_kien).is_err() {
                         return;
                     }
@@ -252,9 +388,12 @@ pub fn spawn(
             if chup_tay {
                 can_chup.push(CaptureKind::Manual);
             }
-            // Qua vạch và chuyển động dùng chung khoảng nghỉ; qua vạch được xét trước.
+            // Ba kiểu tự chụp dùng chung khoảng nghỉ; qua vạch được xét trước.
             if co_vat_qua_vach && chup_khi_qua_vach && nghi.ready(Instant::now()) {
                 can_chup.push(CaptureKind::Cross);
+            }
+            if so_ai_vua_doi && chup_khi_so_doi && nghi.ready(Instant::now()) {
+                can_chup.push(CaptureKind::Count);
             }
             if moving && tu_chup && nghi.ready(Instant::now()) {
                 can_chup.push(CaptureKind::Motion);
@@ -271,6 +410,7 @@ pub fn spawn(
                 if phai_dung {
                     tu_chup = false;
                     chup_khi_qua_vach = false;
+                    chup_khi_so_doi = false;
                 }
 
                 if events.send(Event::Captured { kind, result }).is_err() {
@@ -356,6 +496,7 @@ mod tests {
             rong,
             cao,
             mat_ms,
+            ..
         } = su_kien
         else {
             unreachable!()
@@ -423,6 +564,189 @@ mod tests {
         assert_eq!(so_lan_goi.load(Ordering::SeqCst), 1);
     }
 
+    /// Bộ tìm vật giả trả về số người do bài kiểm thử điều khiển.
+    struct MayDoiSo {
+        so_nguoi: Arc<AtomicUsize>,
+    }
+
+    impl Detector for MayDoiSo {
+        fn detect(&mut self, _frame: &Frame) -> anyhow::Result<Vec<Detection>> {
+            Ok(vec![nguoi_gia(); self.so_nguoi.load(Ordering::SeqCst)])
+        }
+    }
+
+    fn da_on_dinh_o(su_kien: &Event, so: usize) -> bool {
+        matches!(su_kien, Event::Objects { on_dinh: Some(n), loai: 0, .. } if *n == so)
+    }
+
+    #[test]
+    fn so_on_dinh_duoc_bao_ve_va_ghi_file() {
+        let tam = tempfile::tempdir().unwrap();
+        let (gui_hinh, gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
+        let so_nguoi = Arc::new(AtomicUsize::new(1));
+        let may = MayDoiSo {
+            so_nguoi: so_nguoi.clone(),
+        };
+        gui_lenh.send(Command::SetDetector(Box::new(may))).unwrap();
+        gui_lenh.send(Command::SetAiEnabled(true)).unwrap();
+
+        // Kết quả đầu tiên chưa thể ổn định: số phải giữ nguyên 1 giây đã.
+        let su_kien = gui_hinh_toi_khi(&gui_hinh, &nhan_su_kien, |su_kien| {
+            matches!(su_kien, Event::Objects { .. })
+        });
+        assert!(matches!(su_kien, Event::Objects { on_dinh: None, .. }));
+
+        gui_hinh_toi_khi(&gui_hinh, &nhan_su_kien, |su_kien| da_on_dinh_o(su_kien, 1));
+        so_nguoi.store(3, Ordering::SeqCst);
+        gui_hinh_toi_khi(&gui_hinh, &nhan_su_kien, |su_kien| da_on_dinh_o(su_kien, 3));
+        drop(gui_hinh);
+
+        // Chưa bật chụp khi số đổi nên không có ảnh; file có đúng hai lần số ổn định.
+        assert!(
+            !nhan_su_kien
+                .iter()
+                .any(|su_kien| matches!(su_kien, Event::Captured { .. }))
+        );
+        assert!(!tam.path().join("captures").exists());
+        let noi_dung = std::fs::read_to_string(tam.path().join("counts.csv")).unwrap();
+        let cac_dong: Vec<&str> = noi_dung.lines().collect();
+        assert_eq!(cac_dong.len(), 3, "{noi_dung}");
+        assert_eq!(cac_dong[0], "\u{FEFF}thoi_gian,loai,so_luong");
+        assert!(cac_dong[1].ends_with(",người,1"));
+        assert!(cac_dong[2].ends_with(",người,3"));
+    }
+
+    #[test]
+    fn chup_khi_so_dem_doi() {
+        let tam = tempfile::tempdir().unwrap();
+        let (gui_hinh, gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
+        let so_nguoi = Arc::new(AtomicUsize::new(1));
+        let may = MayDoiSo {
+            so_nguoi: so_nguoi.clone(),
+        };
+        gui_lenh.send(Command::SetDetector(Box::new(may))).unwrap();
+        gui_lenh.send(Command::SetAiEnabled(true)).unwrap();
+        gui_lenh.send(Command::SetCaptureOnCount(true)).unwrap();
+
+        // Lần đầu có số thì không chụp: đó chưa phải là "thay đổi".
+        gui_hinh_toi_khi(&gui_hinh, &nhan_su_kien, |su_kien| {
+            assert!(!matches!(su_kien, Event::Captured { .. }));
+            da_on_dinh_o(su_kien, 1)
+        });
+
+        so_nguoi.store(2, Ordering::SeqCst);
+        let su_kien = gui_hinh_toi_khi(&gui_hinh, &nhan_su_kien, |su_kien| {
+            matches!(su_kien, Event::Captured { .. })
+        });
+        assert!(matches!(
+            su_kien,
+            Event::Captured {
+                kind: CaptureKind::Count,
+                result: Ok(_)
+            }
+        ));
+        let nhat_ky = std::fs::read_to_string(tam.path().join("events.csv")).unwrap();
+        assert!(nhat_ky.lines().nth(1).unwrap().contains(",count,"));
+    }
+
+    #[test]
+    fn khong_ghi_duoc_so_dem_thi_bao_loi() {
+        let tam = tempfile::tempdir().unwrap();
+        // Đặt một thư mục trùng tên file CSV để việc ghi thất bại.
+        std::fs::create_dir(tam.path().join("counts.csv")).unwrap();
+        let (gui_hinh, gui_lenh, nhan_su_kien) = khoi_dong(tam.path(), 10_000_000);
+        let may = MayDoiSo {
+            so_nguoi: Arc::new(AtomicUsize::new(1)),
+        };
+        gui_lenh.send(Command::SetDetector(Box::new(may))).unwrap();
+        gui_lenh.send(Command::SetAiEnabled(true)).unwrap();
+
+        gui_hinh_toi_khi(&gui_hinh, &nhan_su_kien, |su_kien| {
+            matches!(su_kien, Event::CountLogFailed(_))
+        });
+        // Số vẫn được báo về dù không ghi được file, và lỗi không lặp lại ở mọi hình.
+        gui_hinh_toi_khi(&gui_hinh, &nhan_su_kien, |su_kien| {
+            assert!(!matches!(su_kien, Event::CountLogFailed(_)));
+            da_on_dinh_o(su_kien, 1)
+        });
+    }
+
+    fn giay(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn dem_ai_ghi_khi_doi_va_moi_60_giay() {
+        let t = Instant::now();
+        let mut dem = DemAi::new();
+        let mot = [nguoi_gia()];
+        let hai = [nguoi_gia(), nguoi_gia()];
+
+        let chua = BuocDem {
+            on_dinh: None,
+            vua_doi: false,
+            can_ghi: None,
+        };
+        assert_eq!(dem.nhan(&mot, t), chua);
+        // Có số lần đầu: ghi file nhưng không tính là "vừa đổi".
+        assert_eq!(
+            dem.nhan(&mot, t + giay(1)),
+            BuocDem {
+                on_dinh: Some(1),
+                vua_doi: false,
+                can_ghi: Some(1)
+            }
+        );
+        // Số giữ nguyên: không ghi cho tới khi đủ 60 giây kể từ lần ghi trước.
+        let yen = BuocDem {
+            on_dinh: Some(1),
+            vua_doi: false,
+            can_ghi: None,
+        };
+        for s in 2..=60 {
+            assert_eq!(dem.nhan(&mot, t + giay(s)), yen, "giây {s}");
+        }
+        assert_eq!(dem.nhan(&mot, t + giay(61)).can_ghi, Some(1));
+        assert_eq!(dem.nhan(&mot, t + giay(62)), yen);
+
+        // Số đổi và giữ 1 giây: ghi ngay, và báo là vừa đổi.
+        assert_eq!(dem.nhan(&hai, t + giay(63)), yen);
+        assert_eq!(
+            dem.nhan(&hai, t + giay(64)),
+            BuocDem {
+                on_dinh: Some(2),
+                vua_doi: true,
+                can_ghi: Some(2)
+            }
+        );
+    }
+
+    #[test]
+    fn dem_ai_tinh_lai_sau_khi_bi_ngat_hoac_doi_loai() {
+        let t = Instant::now();
+        let mut dem = DemAi::new();
+        let mot = [nguoi_gia()];
+        dem.nhan(&mot, t);
+        assert_eq!(dem.nhan(&mot, t + giay(1)).on_dinh, Some(1));
+
+        // AI im 10 giây rồi chạy lại: số cũ bị bỏ, và lần có số lại không tính là "vừa đổi".
+        assert_eq!(dem.nhan(&[], t + giay(11)).on_dinh, None);
+        let buoc = dem.nhan(&[], t + giay(12));
+        assert_eq!(
+            (buoc.on_dinh, buoc.vua_doi, buoc.can_ghi),
+            (Some(0), false, Some(0))
+        );
+
+        // Đổi sang loại 39 (không có vật nào loại đó): cũng tính lại từ đầu.
+        dem.dat_loai(39);
+        assert_eq!(dem.nhan(&mot, t + giay(13)).on_dinh, None);
+        let buoc = dem.nhan(&mot, t + giay(14));
+        assert_eq!(
+            (buoc.on_dinh, buoc.vua_doi, buoc.can_ghi),
+            (Some(0), false, Some(0))
+        );
+    }
+
     fn hinh(co_khoi_trang: bool) -> Arc<Frame> {
         let (rong, cao) = (640u32, 360u32);
         let mut rgb = vec![128u8; (rong * cao * 3) as usize];
@@ -449,6 +773,7 @@ mod tests {
             thu_muc_anh: tam.join("captures"),
             tep_su_kien: tam.join("events.csv"),
             tep_qua_vach: tam.join("crossings.csv"),
+            tep_so_dem: tam.join("counts.csv"),
             gioi_han_byte,
         };
         spawn(
@@ -486,7 +811,7 @@ mod tests {
                 Event::Count { .. } | Event::CrossingLogFailed(_) => {
                     panic!("không được báo số đếm khi chưa ai đặt vạch")
                 }
-                Event::Objects { .. } | Event::AiFailed(_) => {
+                Event::Objects { .. } | Event::AiFailed(_) | Event::CountLogFailed(_) => {
                     panic!("không được chạy AI khi chưa ai giao mô hình")
                 }
             })

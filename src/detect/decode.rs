@@ -111,9 +111,31 @@ pub fn nms(mut dets: Vec<Detection>, iou_thr: f32) -> Vec<Detection> {
     giu_lai
 }
 
+/// Số vật thuộc một loại trong danh sách mô hình trả về.
+pub fn count_class(dets: &[Detection], class_id: usize) -> usize {
+    dets.iter().filter(|vat| vat.class_id == class_id).count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dem_chi_tinh_loai_dang_chon() {
+        let vat = |class_id| Detection {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 1.0,
+            y2: 1.0,
+            score: 0.9,
+            class_id,
+        };
+        let cac_vat = [vat(0), vat(39), vat(0)];
+        assert_eq!(count_class(&cac_vat, 0), 2);
+        assert_eq!(count_class(&cac_vat, 39), 1);
+        assert_eq!(count_class(&cac_vat, 41), 0);
+        assert_eq!(count_class(&[], 0), 0);
+    }
 
     fn ket_qua_rong() -> Vec<f32> {
         vec![0.0; SO_DONG * SO_COT]
