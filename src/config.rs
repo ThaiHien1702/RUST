@@ -30,6 +30,8 @@ pub struct Config {
     pub count_class: usize,
     /// Có chụp ảnh mỗi khi số vật AI đếm được thay đổi không.
     pub capture_on_count: bool,
+    /// Đếm qua vạch theo vật AI nhìn thấy (true) hay theo cụm chuyển động (false).
+    pub line_by_ai: bool,
 }
 
 impl Default for Config {
@@ -46,6 +48,7 @@ impl Default for Config {
             ai_enabled: true,
             count_class: 0,
             capture_on_count: false,
+            line_by_ai: false,
         }
     }
 }
@@ -153,6 +156,7 @@ mod tests {
             ai_enabled: false,
             count_class: 39,
             capture_on_count: true,
+            line_by_ai: true,
         };
 
         cau_hinh.save(&tep).unwrap();
@@ -210,7 +214,9 @@ mod tests {
         let tep = thu_muc.path().join("config.toml");
         Config::default().save(&tep).unwrap();
 
-        assert!(!std::fs::read_to_string(&tep).unwrap().contains("line"));
+        // Chỉ xét dòng `line = …`; dòng `line_by_ai` là cài đặt khác.
+        let noi_dung = std::fs::read_to_string(&tep).unwrap();
+        assert!(!noi_dung.lines().any(|dong| dong.starts_with("line =")));
         assert_eq!(Config::load(&tep), (Config::default(), None));
     }
 

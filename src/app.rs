@@ -271,6 +271,7 @@ impl CamCountApp {
         self.gui_lenh(Command::SetShowMask(self.hien_vung_chuyen_dong));
         // Luồng phân tích mới bắt đầu từ 0: đưa vạch và số đang có xuống để đếm tiếp.
         self.gui_lenh(Command::SetCaptureOnCross(self.cau_hinh.capture_on_cross));
+        self.gui_lenh(Command::SetLineByAi(self.cau_hinh.line_by_ai));
         self.gui_lenh(Command::SetLine(self.vach()));
         self.gui_lenh(Command::RestoreCount {
             vao: self.so_vao,
@@ -302,6 +303,13 @@ impl CamCountApp {
         if let TrangThaiAi::SanSang(mo_hinh) = &self.ai {
             self.gui_lenh(Command::SetDetector(Box::new(mo_hinh.clone())));
         }
+    }
+
+    /// Mô hình đã nạp, đang bật và chưa gặp lỗi.
+    fn ai_dang_chay(&self) -> bool {
+        matches!(self.ai, TrangThaiAi::SanSang(_))
+            && self.cau_hinh.ai_enabled
+            && self.loi_ai.is_none()
     }
 
     fn bo_ket_qua_ai(&mut self) {
@@ -972,6 +980,25 @@ impl CamCountApp {
                 "Tạm dừng — chưa kết nối"
             };
             ui.colored_label(MAU_LOI, ly_do);
+        }
+        let theo_ai_cu = self.cau_hinh.line_by_ai;
+        ui.horizontal(|ui| {
+            ui.label("Đếm theo:");
+            ui.radio_value(&mut self.cau_hinh.line_by_ai, false, "Chuyển động")
+                .on_hover_text("Mọi thứ chuyển động đi qua vạch đều được đếm");
+            ui.radio_value(&mut self.cau_hinh.line_by_ai, true, "AI")
+                .on_hover_text("Chỉ đếm vật thuộc loại đang chọn ở khung \"Đếm bằng AI\"");
+        });
+        if self.cau_hinh.line_by_ai != theo_ai_cu {
+            self.gui_lenh(Command::SetLineByAi(self.cau_hinh.line_by_ai));
+            self.danh_dau_cau_hinh_doi();
+        }
+        if self.cau_hinh.line_by_ai {
+            if self.ai_dang_chay() {
+                ui.label(format!("Chỉ đếm: {}", coco::ten(self.cau_hinh.count_class)));
+            } else {
+                ui.colored_label(MAU_LOI, "Tạm dừng — AI đang tắt");
+            }
         }
         if ui
             .checkbox(

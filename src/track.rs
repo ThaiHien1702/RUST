@@ -1,5 +1,7 @@
 /// Hai hình liên tiếp, một vật không đi xa hơn bấy nhiêu (toạ độ 0–1) thì vẫn là nó.
 pub const KHOANG_CACH_LON_NHAT: f32 = 0.12;
+/// Khi tâm vật lấy từ AI: AI chạy ít hình mỗi giây hơn nên vật kịp đi xa hơn giữa hai lần.
+pub const KHOANG_CACH_LON_NHAT_AI: f32 = 0.2;
 /// Vật không thấy quá bấy nhiêu hình liên tiếp thì bị quên.
 pub const SO_HINH_MAT_DAU: u32 = 5;
 

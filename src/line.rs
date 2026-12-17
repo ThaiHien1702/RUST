@@ -159,11 +159,43 @@ impl LineCounter {
         self.in_count = 0;
         self.out_count = 0;
     }
+
+    /// Quên vị trí của mọi vật nhưng giữ số đếm. Dùng khi nguồn vật thay đổi
+    /// (số định danh bắt đầu lại, không còn chỉ cùng một vật như trước).
+    pub fn forget_tracks(&mut self) {
+        self.ben_cua_vat.clear();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quen_vat_thi_giu_so_dem_va_khong_dem_nham() {
+        let vat = |id, cx| Track {
+            id,
+            cx,
+            cy: 0.5,
+            missed: 0,
+        };
+        let vach = Line {
+            a: (0.5, 0.1),
+            b: (0.5, 0.9),
+        };
+        let mut bo_dem = LineCounter::new(vach, LE_MAC_DINH);
+        bo_dem.update(&[vat(1, 0.3)]);
+        assert_eq!(bo_dem.update(&[vat(1, 0.7)]).len(), 1);
+        assert_eq!((bo_dem.in_count, bo_dem.out_count), (1, 0));
+
+        // Vật số 1 của nguồn mới là một vật khác: nó hiện ra ở bên kia vạch thì không đếm.
+        bo_dem.forget_tracks();
+        assert!(bo_dem.update(&[vat(1, 0.3)]).is_empty());
+        assert_eq!((bo_dem.in_count, bo_dem.out_count), (1, 0));
+        // Nhưng từ đó nó đi qua vạch thì vẫn đếm bình thường.
+        assert_eq!(bo_dem.update(&[vat(1, 0.7)]).len(), 1);
+        assert_eq!((bo_dem.in_count, bo_dem.out_count), (2, 0));
+    }
 
     /// Vạch dọc giữa hình, `a` ở trên: bên trái màn hình là âm, bên phải là dương.
     fn vach_doc() -> Line {

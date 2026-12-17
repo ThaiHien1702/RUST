@@ -116,9 +116,61 @@ pub fn count_class(dets: &[Detection], class_id: usize) -> usize {
     dets.iter().filter(|vat| vat.class_id == class_id).count()
 }
 
+/// Tâm của các vật thuộc một loại, theo toạ độ 0–1 trên hình `frame_w`×`frame_h`.
+/// Đây là thứ bộ theo dõi cần: nó không quan tâm tâm đến từ AI hay từ cụm chuyển động.
+pub fn centers(dets: &[Detection], class_id: usize, frame_w: u32, frame_h: u32) -> Vec<(f32, f32)> {
+    if frame_w == 0 || frame_h == 0 {
+        return Vec::new();
+    }
+    let (rong, cao) = (frame_w as f32, frame_h as f32);
+    dets.iter()
+        .filter(|vat| vat.class_id == class_id)
+        .map(|vat| {
+            let cx = (vat.x1 + vat.x2) / 2.0 / rong;
+            let cy = (vat.y1 + vat.y2) / 2.0 / cao;
+            (cx.clamp(0.0, 1.0), cy.clamp(0.0, 1.0))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tam_chi_lay_loai_dang_chon() {
+        let khung = |x1, y1, x2, y2, class_id| Detection {
+            x1,
+            y1,
+            x2,
+            y2,
+            score: 0.9,
+            class_id,
+        };
+        let cac_vat = [
+            khung(100.0, 50.0, 300.0, 250.0, 0),
+            khung(400.0, 100.0, 600.0, 300.0, 39),
+        ];
+        // Hình 800×400: khung người có tâm (200, 150) → (0.25, 0.375).
+        assert_eq!(centers(&cac_vat, 0, 800, 400), [(0.25, 0.375)]);
+        assert_eq!(centers(&cac_vat, 39, 800, 400), [(0.625, 0.5)]);
+        assert!(centers(&cac_vat, 41, 800, 400).is_empty());
+    }
+
+    #[test]
+    fn tam_khong_ra_ngoai_hinh() {
+        // Khung lấn ra ngoài mép hình thì tâm vẫn được kéo về trong khoảng 0–1.
+        let lan_ra = [Detection {
+            x1: -300.0,
+            y1: 300.0,
+            x2: 100.0,
+            y2: 700.0,
+            score: 0.9,
+            class_id: 0,
+        }];
+        assert_eq!(centers(&lan_ra, 0, 800, 400), [(0.0, 1.0)]);
+        assert!(centers(&lan_ra, 0, 0, 0).is_empty());
+    }
 
     #[test]
     fn dem_chi_tinh_loai_dang_chon() {
