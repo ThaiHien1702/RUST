@@ -3,6 +3,7 @@ use crate::blob::Blob;
 use crate::capture::{DaChup, NoiLuu};
 use crate::config::Config;
 use crate::detect::decode::Detection;
+use crate::detect::stable::StableCount;
 use crate::detect::{self, ObjectCounter, coco};
 use crate::line::Line;
 use crate::motion::{MASK_H, MASK_W};
@@ -110,6 +111,8 @@ pub struct CamCountApp {
     /// Lúc nhận kết quả AI gần nhất; `None` = chưa có hoặc đã bỏ.
     ai_luc: Option<Instant>,
     ai_ms: f32,
+    /// Số đếm đã lọc nhấp nháy, thứ được hiện ở dòng "Đang có".
+    so_on_dinh: StableCount,
     loi_ai: Option<String>,
     ve_vach: VeVach,
     /// Số vật đã qua vạch, theo báo cáo gần nhất của luồng phân tích.
@@ -171,6 +174,7 @@ impl CamCountApp {
             co_hinh_ai: (0, 0),
             ai_luc: None,
             ai_ms: 0.0,
+            so_on_dinh: StableCount::default(),
             loi_ai: None,
             ve_vach: VeVach::Khong,
             so_vao: 0,
@@ -302,6 +306,7 @@ impl CamCountApp {
     fn bo_ket_qua_ai(&mut self) {
         self.vat_ai.clear();
         self.ai_luc = None;
+        self.so_on_dinh.reset();
     }
 
     /// Kết quả AI còn mới và nguồn hình đang chạy thì mới đáng tin.
@@ -309,10 +314,29 @@ impl CamCountApp {
         self.dang_co_hinh() && self.ai_luc.is_some_and(|luc| luc.elapsed() < AI_CU_SAU)
     }
 
-    /// Số vật thuộc loại đang chọn; `None` khi không có kết quả đáng tin.
+    /// Số vật ổn định thuộc loại đang chọn; `None` khi không có kết quả đáng tin
+    /// hoặc số chưa giữ nguyên đủ lâu.
     fn so_dang_co(&self) -> Option<usize> {
-        self.ket_qua_ai_con_moi()
-            .then(|| dem_theo_loai(&self.vat_ai, self.cau_hinh.count_class))
+        if self.ket_qua_ai_con_moi() {
+            self.so_on_dinh.value()
+        } else {
+            None
+        }
+    }
+
+    /// Nhận kết quả mới của mô hình và cập nhật số ổn định.
+    fn nhan_vat_ai(&mut self, cac_vat: Vec<Detection>, co_hinh: (u32, u32), mat_ms: f32) {
+        // Kết quả trước đã quá cũ thì số ổn định cũ không còn đáng tin: tính lại từ đầu.
+        if !self.ket_qua_ai_con_moi() {
+            self.so_on_dinh.reset();
+        }
+        let luc_nay = Instant::now();
+        let so_tho = dem_theo_loai(&cac_vat, self.cau_hinh.count_class);
+        self.so_on_dinh.update(so_tho, luc_nay);
+        self.vat_ai = cac_vat;
+        self.co_hinh_ai = co_hinh;
+        self.ai_luc = Some(luc_nay);
+        self.ai_ms = mat_ms;
     }
 
     fn vach(&self) -> Option<Line> {
@@ -418,10 +442,7 @@ impl CamCountApp {
                 } => {
                     // Kết quả có thể tới muộn, sau khi người dùng đã tắt AI.
                     if self.cau_hinh.ai_enabled {
-                        self.vat_ai = cac_vat;
-                        self.co_hinh_ai = (rong, cao);
-                        self.ai_luc = Some(Instant::now());
-                        self.ai_ms = mat_ms;
+                        self.nhan_vat_ai(cac_vat, (rong, cao), mat_ms);
                     }
                 }
                 Event::AiFailed(loi) => {
@@ -547,8 +568,7 @@ impl CamCountApp {
                 self.lop_phu = None;
                 self.cac_cum.clear();
                 self.cac_vat.clear();
-                self.vat_ai.clear();
-                self.ai_luc = None;
+                self.bo_ket_qua_ai();
                 if !da_bao {
                     self.ghi_nhat_ky(format!("Mất kết nối: {reason}. Đang tự thử lại…"));
                 }
@@ -840,6 +860,8 @@ impl CamCountApp {
                 });
         });
         if self.cau_hinh.count_class != loai_cu {
+            // Số của loại cũ không nói gì về loại mới.
+            self.so_on_dinh.reset();
             self.danh_dau_cau_hinh_doi();
         }
 
@@ -852,18 +874,20 @@ impl CamCountApp {
         }
 
         // Không có kết quả đáng tin (mất hình, AI tắt, kết quả quá cũ) thì không đoán số.
-        match self.so_dang_co() {
-            Some(so) => {
-                ui.label(
-                    egui::RichText::new(format!("Đang có: {so}"))
-                        .size(22.0)
-                        .strong(),
-                );
-                ui.label(format!("AI: {:.0} ms mỗi hình", self.ai_ms));
-            }
-            None => {
-                ui.label(egui::RichText::new("Đang có: —").size(22.0).strong());
-            }
+        let con_moi = self.ket_qua_ai_con_moi();
+        let so = match self.so_dang_co() {
+            Some(so) => so.to_string(),
+            // Có kết quả nhưng số chưa giữ nguyên đủ lâu.
+            None if con_moi => "…".to_owned(),
+            None => "—".to_owned(),
+        };
+        ui.label(
+            egui::RichText::new(format!("Đang có: {so}"))
+                .size(22.0)
+                .strong(),
+        );
+        if con_moi {
+            ui.label(format!("AI: {:.0} ms mỗi hình", self.ai_ms));
         }
         if self.ai_luc.is_some() {
             // Vẽ lại sau một lúc để số tự chuyển thành "—" khi kết quả hết mới.

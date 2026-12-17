@@ -1,6 +1,7 @@
 pub mod coco;
 pub mod decode;
 pub mod preprocess;
+pub mod stable;
 
 use crate::frame::Frame;
 use decode::Detection;
